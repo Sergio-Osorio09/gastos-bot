@@ -1,5 +1,6 @@
 import os
 import re
+import logging
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -14,7 +15,7 @@ from sheets import (
     registrar_gasto, obtener_resumen_mes, obtener_resumen_semana,
     obtener_total_categoria, obtener_resumen_tarjeta,
     obtener_resumen_tarjeta_desde, editar_ultimo_gasto, borrar_ultimo_gasto,
-    obtener_total_gastado_tarjeta_mes
+    obtener_total_gastado_tarjeta_mes, mes_actual
 )
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -267,8 +268,7 @@ async def tarjeta_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def presupuesto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
     from sheets import obtener_total_gastado_tarjeta_mes
-    mes_actual = datetime.now().strftime("%B %Y")
-    lineas = [f"💳 *Presupuesto — {mes_actual}*\n"]
+    lineas = [f"💳 *Presupuesto — {mes_actual()}*\n"]
 
     for tarjeta, limite in PRESUPUESTOS.items():
         if not limite:
@@ -458,6 +458,14 @@ async def resumen_automatico(context: ContextTypes.DEFAULT_TYPE):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+async def on_error(update, context):
+    """Ignora el error benigno de 'mensaje no modificado' (doble-tap de botón); loguea el resto."""
+    from telegram.error import BadRequest
+    err = context.error
+    if isinstance(err, BadRequest) and "not modified" in str(err).lower():
+        return
+    logging.error("Error no manejado en el bot", exc_info=err)
+
 async def post_init(app: Application):
     """Configura el menú nativo de comandos (el que sale al escribir '/')."""
     await app.bot.set_my_commands([
@@ -489,6 +497,7 @@ def main():
     app.add_handler(CommandHandler("borrar", borrar))
     app.add_handler(CallbackQueryHandler(boton))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, registrar))
+    app.add_error_handler(on_error)
 
     # Resumen automático todos los domingos a las 8pm (hora Perú = UTC-5)
     app.job_queue.run_daily(

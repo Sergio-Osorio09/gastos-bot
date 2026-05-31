@@ -27,6 +27,17 @@ EMOJIS_TARJETA = {
     "efectivo": "💵",
 }
 
+# Nombre de mes en español, fijo (NO depende del locale del sistema operativo).
+MESES_ES = {
+    1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
+    7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
+}
+
+def mes_actual(dt=None) -> str:
+    """Devuelve el mes en formato fijo 'Mayo 2026', igual en cualquier sistema."""
+    dt = dt or datetime.now()
+    return f"{MESES_ES[dt.month]} {dt.year}"
+
 def get_sheet():
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
     creds_dict = json.loads(creds_json)
@@ -40,9 +51,10 @@ def registrar_gasto(fecha, hora, categoria, monto, tarjeta, descripcion) -> bool
     """
     try:
         sheet = get_sheet()
-        mes_actual = datetime.now().strftime("%B %Y")
-        fila = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual]
-        sheet.append_row(fila, value_input_option="USER_ENTERED")
+        fila = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual()]
+        # RAW: guarda los valores como texto literal; evita que Sheets convierta
+        # "Mayo 2026" o la fecha a un formato distinto que luego no coincida al filtrar.
+        sheet.append_row(fila, value_input_option="RAW")
         return True
     except Exception as e:
         print(f"Error al registrar: {e}")
@@ -54,8 +66,8 @@ def obtener_todos_los_gastos():
     return sheet.get_all_records()
 
 def _filtrar_mes(registros):
-    mes_actual = datetime.now().strftime("%B %Y")
-    return [r for r in registros if str(r.get("Mes", "")).strip() == mes_actual]
+    objetivo = mes_actual().strip().lower()
+    return [r for r in registros if str(r.get("Mes", "")).strip().lower() == objetivo]
 
 def _filtrar_tarjeta(registros, tarjeta):
     return [r for r in registros if r.get("Tarjeta", "").lower() == tarjeta.lower()]
@@ -83,11 +95,10 @@ def _formatear_resumen_categorias(gastos, titulo) -> str:
 def obtener_resumen_mes() -> str:
     try:
         registros = obtener_todos_los_gastos()
-        mes_actual = datetime.now().strftime("%B %Y")
         gastos = _filtrar_mes(registros)
 
         if not gastos:
-            return f"📭 No hay gastos en *{mes_actual}*."
+            return f"📭 No hay gastos en *{mes_actual()}*."
 
         total = sum(float(r.get("Monto", 0)) for r in gastos)
         por_categoria = {}
@@ -99,7 +110,7 @@ def obtener_resumen_mes() -> str:
             por_categoria[cat] = por_categoria.get(cat, 0) + monto
             por_tarjeta[tar] = por_tarjeta.get(tar, 0) + monto
 
-        lineas = [f"📊 *Resumen de {mes_actual}*\n"]
+        lineas = [f"📊 *Resumen de {mes_actual()}*\n"]
         lineas.append("*Por categoría:*")
         for cat, subtotal in sorted(por_categoria.items(), key=lambda x: -x[1]):
             emoji = EMOJIS.get(cat.lower(), "📦")
@@ -141,10 +152,10 @@ def obtener_resumen_semana() -> str:
 def obtener_total_categoria(categoria: str) -> str:
     try:
         registros = obtener_todos_los_gastos()
-        mes_actual = datetime.now().strftime("%B %Y")
+        objetivo_mes = mes_actual().strip().lower()
         gastos = [
             r for r in registros
-            if str(r.get("Mes", "")).strip() == mes_actual
+            if str(r.get("Mes", "")).strip().lower() == objetivo_mes
             and r.get("Categoría", "").lower() == categoria.lower()
         ]
 
@@ -154,7 +165,7 @@ def obtener_total_categoria(categoria: str) -> str:
         total = sum(float(r.get("Monto", 0)) for r in gastos)
         emoji = EMOJIS.get(categoria.lower(), "📦")
 
-        lineas = [f"{emoji} *{categoria.capitalize()} — {mes_actual}*\n"]
+        lineas = [f"{emoji} *{categoria.capitalize()} — {mes_actual()}*\n"]
         for r in gastos[-10:]:
             tar = r.get("Tarjeta", "EFECTIVO")
             lineas.append(f"• {r['Fecha']} — S/ {float(r['Monto']):.2f} — {tar} — {r['Descripción']}")
@@ -219,12 +230,11 @@ def editar_ultimo_gasto(categoria, monto, tarjeta, descripcion) -> tuple:
             return False, "No hay gastos registrados."
 
         ultima_fila = len(todos)  # índice 1-based en Sheets
-        mes_actual = datetime.now().strftime("%B %Y")
         fecha = todos[-1][0]
         hora = todos[-1][1]
 
-        nuevos_valores = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual]
-        sheet.update(f"A{ultima_fila}:G{ultima_fila}", [nuevos_valores])
+        nuevos_valores = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual()]
+        sheet.update(range_name=f"A{ultima_fila}:G{ultima_fila}", values=[nuevos_valores], value_input_option="RAW")
         return True, "ok"
     except Exception as e:
         print(f"Error editar: {e}")
