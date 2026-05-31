@@ -6,8 +6,10 @@ from dotenv import load_dotenv
 # Carga las variables del .env antes de importar sheets (que lee SPREADSHEET_ID al importarse)
 load_dotenv()
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
+)
 from sheets import (
     registrar_gasto, obtener_resumen_mes, obtener_resumen_semana,
     obtener_total_categoria, obtener_resumen_tarjeta,
@@ -42,12 +44,15 @@ PRESUPUESTOS = {
 AYUDA = """
 📋 *Comandos disponibles:*
 
-*Registrar un gasto:*
-`[categoría] [monto] [tarjeta] [descripción]`
-• `comida 15.50` → efectivo por defecto
-• `comida 15.50 bcp almuerzo` → con BCP débito
-• `transporte 2 interbank uber` → con Interbank crédito
-• `efectivo 200 bcp retiro` → registrar retiro
+*Registrar un gasto (modo fácil 🆕):*
+Solo envía el *monto* y una descripción; el bot te preguntará la *categoría* y la *tarjeta* con botones:
+• `30 kfc` → eliges categoría y tarjeta tocando 👆
+• `12.50 pasaje` → igual, con botones
+
+*Modo rápido (todo en un mensaje):*
+• `comida 15.50 bcp almuerzo` → registra directo
+• `transporte 2 interbank uber` → con Interbank
+Si falta la categoría o la tarjeta, te lo pregunto con botones.
 
 *Tarjetas:* bcp (débito) · interbank (crédito) · efectivo
 
@@ -122,6 +127,67 @@ def parsear_mensaje(texto: str):
         descripcion = f"Gasto de {categoria}"
 
     return categoria, monto, tarjeta, descripcion.strip()
+
+def analizar_mensaje(texto: str):
+    """
+    Como parsear_mensaje, pero distingue lo que el usuario puso EXPLÍCITAMENTE
+    de lo que falta, para poder preguntarlo con botones.
+    Retorna dict {monto, categoria|None, tarjeta|None, descripcion} o None.
+    """
+    texto = texto.strip().lower()
+    match = re.search(r'(\d+(?:[.,]\d{1,2})?)', texto)
+    if not match:
+        return None
+
+    monto = float(match.group(1).replace(",", "."))
+    resto = (texto[:match.start()] + texto[match.end():]).strip()
+    palabras = resto.split()
+
+    # Tarjeta explícita (si aparece una palabra de tarjeta)
+    tarjeta = None
+    sin_tarjeta = []
+    for p in palabras:
+        if tarjeta is None and p in TARJETAS:
+            tarjeta = p
+        else:
+            sin_tarjeta.append(p)
+
+    # Categoría: si la primera palabra es un nombre exacto de categoría, la usamos y la quitamos
+    categoria = None
+    if sin_tarjeta and sin_tarjeta[0] in CATEGORIAS:
+        categoria = sin_tarjeta[0]
+        sin_tarjeta = sin_tarjeta[1:]
+    else:
+        # Si no, intentamos detectarla por palabra clave (sin quitar nada de la descripción)
+        detectada = detectar_categoria(texto)
+        if detectada != "otros":
+            categoria = detectada
+
+    descripcion = " ".join(sin_tarjeta).strip()
+    return {"monto": monto, "categoria": categoria, "tarjeta": tarjeta, "descripcion": descripcion}
+
+def teclado_categorias() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🍽️ Comida", callback_data="cat:comida"),
+         InlineKeyboardButton("🚌 Transporte", callback_data="cat:transporte")],
+        [InlineKeyboardButton("🎮 Entretenim.", callback_data="cat:entretenimiento"),
+         InlineKeyboardButton("💡 Servicios", callback_data="cat:servicios")],
+        [InlineKeyboardButton("🎉 Salidas", callback_data="cat:salidas"),
+         InlineKeyboardButton("📦 Otros", callback_data="cat:otros")],
+    ])
+
+def teclado_tarjetas() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🏦 BCP", callback_data="card:bcp"),
+        InlineKeyboardButton("💳 Interbank", callback_data="card:interbank"),
+        InlineKeyboardButton("💵 Efectivo", callback_data="card:efectivo"),
+    ]])
+
+def teclado_acciones() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✏️ Editar", callback_data="edit"),
+        InlineKeyboardButton("🗑️ Borrar", callback_data="del"),
+    ]])
 
 def es_autorizado(update: Update) -> bool:
     return update.effective_user.id == TU_CHAT_ID
@@ -265,39 +331,120 @@ async def borrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(f"❌ No se pudo eliminar: {info}")
 
+def nombre_tarjeta_largo(tarjeta: str) -> str:
+    return "BCP débito" if tarjeta == "bcp" else "Interbank crédito" if tarjeta == "interbank" else "Efectivo"
+
 async def registrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
-    texto = update.message.text
-    resultado = parsear_mensaje(texto)
+    info = analizar_mensaje(update.message.text)
 
-    if not resultado:
+    if not info:
         await update.message.reply_text(
-            "❓ No entendí. Prueba con:\n`comida 15.50 bcp almuerzo`",
+            "❓ No entendí. Envíame al menos un monto, por ejemplo:\n"
+            "`30 kfc`  ·  `comida 15.50 bcp almuerzo`",
             parse_mode="Markdown"
         )
         return
 
-    categoria_detectada, monto, tarjeta, descripcion = resultado
+    # Guardamos el gasto pendiente y preguntamos solo lo que falte (categoría / tarjeta)
+    context.user_data["pending"] = info
+    await pedir_o_finalizar(context, update.message, None)
+
+async def pedir_o_finalizar(context, message, query):
+    """Pide por botones lo que falte (categoría → tarjeta); si está todo, registra."""
+    p = context.user_data.get("pending")
+    if not p:
+        return
+    enviar = query.edit_message_text if query else message.reply_text
+
+    if p["categoria"] is None:
+        desc = p["descripcion"] or "—"
+        await enviar(
+            f"💰 S/ {p['monto']:.2f}  ·  📝 {desc}\n\n📂 *¿Qué categoría?*",
+            reply_markup=teclado_categorias(), parse_mode="Markdown"
+        )
+        return
+
+    if p["tarjeta"] is None:
+        await enviar(
+            f"💰 S/ {p['monto']:.2f}  ·  📂 {p['categoria'].capitalize()}\n\n💳 *¿Con qué tarjeta?*",
+            reply_markup=teclado_tarjetas(), parse_mode="Markdown"
+        )
+        return
+
+    await finalizar_registro(context, message, query)
+
+async def finalizar_registro(context, message, query):
+    p = context.user_data.pop("pending", None)
+    if not p:
+        return
+    categoria, tarjeta, monto = p["categoria"], p["tarjeta"], p["monto"]
+    descripcion = p["descripcion"] or f"Gasto de {categoria}"
     fecha = datetime.now().strftime("%d/%m/%Y")
     hora = datetime.now().strftime("%H:%M")
 
-    ok = registrar_gasto(fecha, hora, categoria_detectada, monto, tarjeta, descripcion)
+    ok = registrar_gasto(fecha, hora, categoria, monto, tarjeta, descripcion)
 
     if ok:
-        nombre_tarjeta = "BCP débito" if tarjeta == "bcp" else "Interbank crédito" if tarjeta == "interbank" else "Efectivo"
-        await update.message.reply_text(
+        texto = (
             f"✅ *Gasto registrado*\n"
-            f"📂 {categoria_detectada.capitalize()}\n"
-            f"💳 {nombre_tarjeta}\n"
+            f"📂 {categoria.capitalize()}\n"
+            f"💳 {nombre_tarjeta_largo(tarjeta)}\n"
             f"💰 S/ {monto:.2f}\n"
-            f"📝 {descripcion}",
+            f"📝 {descripcion}"
+        )
+        markup = teclado_acciones()
+    else:
+        texto = "❌ Error al guardar. Revisa la conexión con Google Sheets."
+        markup = None
+
+    if query:
+        await query.edit_message_text(texto, parse_mode="Markdown", reply_markup=markup)
+        chat_id = query.message.chat_id
+    else:
+        await message.reply_text(texto, parse_mode="Markdown", reply_markup=markup)
+        chat_id = message.chat_id
+
+    if ok and tarjeta in PRESUPUESTOS and PRESUPUESTOS[tarjeta]:
+        await alerta_presupuesto(context, chat_id, tarjeta)
+
+async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Maneja los toques de botones (categoría, tarjeta, editar, borrar)."""
+    query = update.callback_query
+    if query.from_user.id != TU_CHAT_ID:
+        await query.answer("No autorizado")
+        return
+    await query.answer()
+    data = query.data
+
+    if data == "del":
+        ok, info = borrar_ultimo_gasto()
+        await query.edit_message_text(
+            f"🗑️ *Último gasto eliminado:*\n_{info}_" if ok else f"❌ No se pudo eliminar: {info}",
             parse_mode="Markdown"
         )
-        # Verificar presupuesto si aplica
-        if tarjeta in PRESUPUESTOS and PRESUPUESTOS[tarjeta]:
-            await alerta_presupuesto(context, update.effective_chat.id, tarjeta)
-    else:
-        await update.message.reply_text("❌ Error al guardar. Revisa la conexión con Google Sheets.")
+        return
+
+    if data == "edit":
+        await query.edit_message_text(
+            "✏️ Para corregir el último gasto, envía:\n"
+            "`/editar [monto] [tarjeta] [descripción]`\n"
+            "Ejemplo: `/editar 18.50 bcp almuerzo corregido`",
+            parse_mode="Markdown"
+        )
+        return
+
+    p = context.user_data.get("pending")
+    if not p:
+        await query.edit_message_text("⌛ Esta operación expiró. Envíame el gasto de nuevo.")
+        return
+
+    if data.startswith("cat:"):
+        p["categoria"] = data.split(":", 1)[1]
+    elif data.startswith("card:"):
+        p["tarjeta"] = data.split(":", 1)[1]
+
+    await pedir_o_finalizar(context, query.message, query)
 
 # ── Resumen semanal automático (domingos 8pm) ─────────────────────────────────
 
@@ -311,8 +458,23 @@ async def resumen_automatico(context: ContextTypes.DEFAULT_TYPE):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+async def post_init(app: Application):
+    """Configura el menú nativo de comandos (el que sale al escribir '/')."""
+    await app.bot.set_my_commands([
+        BotCommand("mes", "Resumen del mes actual"),
+        BotCommand("semana", "Resumen de los últimos 7 días"),
+        BotCommand("categoria", "Detalle por categoría"),
+        BotCommand("bcp", "Resumen BCP este mes"),
+        BotCommand("interbank", "Resumen Interbank este mes"),
+        BotCommand("efectivo", "Resumen efectivo este mes"),
+        BotCommand("presupuesto", "Estado del presupuesto mensual"),
+        BotCommand("editar", "Editar el último gasto"),
+        BotCommand("borrar", "Borrar el último gasto"),
+        BotCommand("ayuda", "Ver la ayuda"),
+    ])
+
 def main():
-    app = Application.builder().token(TOKEN).build()
+    app = Application.builder().token(TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("ayuda", ayuda))
@@ -325,6 +487,7 @@ def main():
     app.add_handler(CommandHandler("presupuesto", presupuesto))
     app.add_handler(CommandHandler("editar", editar))
     app.add_handler(CommandHandler("borrar", borrar))
+    app.add_handler(CallbackQueryHandler(boton))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, registrar))
 
     # Resumen automático todos los domingos a las 8pm (hora Perú = UTC-5)
