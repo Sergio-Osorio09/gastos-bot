@@ -1,5 +1,6 @@
 import os
 import json
+import time
 from datetime import datetime, timedelta
 import gspread
 from google.oauth2.service_account import Credentials
@@ -38,6 +39,19 @@ def mes_actual(dt=None) -> str:
     dt = dt or datetime.now()
     return f"{MESES_ES[dt.month]} {dt.year}"
 
+def _con_reintentos(operacion, intentos=3, espera=1.0):
+    """Ejecuta una operación de red; si falla por error transitorio, reintenta.
+    Útil para tirones momentáneos de la API de Google (auth, conexión, lectura)."""
+    ultima_exc = None
+    for i in range(intentos):
+        try:
+            return operacion()
+        except Exception as e:
+            ultima_exc = e
+            if i < intentos - 1:
+                time.sleep(espera * (i + 1))
+    raise ultima_exc
+
 def get_sheet():
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
     creds_dict = json.loads(creds_json)
@@ -50,7 +64,7 @@ def registrar_gasto(fecha, hora, categoria, monto, tarjeta, descripcion) -> bool
     Columnas: Fecha | Hora | Categoría | Monto | Tarjeta | Descripción | Mes
     """
     try:
-        sheet = get_sheet()
+        sheet = _con_reintentos(get_sheet)
         fila = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual()]
         # RAW: guarda los valores como texto literal; evita que Sheets convierta
         # "Mayo 2026" o la fecha a un formato distinto que luego no coincida al filtrar.
@@ -62,8 +76,12 @@ def registrar_gasto(fecha, hora, categoria, monto, tarjeta, descripcion) -> bool
 
 def obtener_todos_los_gastos():
     """Columnas esperadas: Fecha, Hora, Categoría, Monto, Tarjeta, Descripción, Mes"""
-    sheet = get_sheet()
-    return sheet.get_all_records()
+    sheet = _con_reintentos(get_sheet)
+    return _con_reintentos(lambda: sheet.get_all_records())
+
+def obtener_gastos_mes():
+    """Registros del mes actual (para gráficos y reportes)."""
+    return _filtrar_mes(obtener_todos_los_gastos())
 
 def _filtrar_mes(registros):
     objetivo = mes_actual().strip().lower()
@@ -182,10 +200,9 @@ def obtener_total_categoria(categoria: str) -> str:
 def obtener_resumen_tarjeta(tarjeta: str) -> str:
     try:
         registros = obtener_todos_los_gastos()
-        mes_actual = datetime.now().strftime("%B %Y")
         gastos = _filtrar_tarjeta(_filtrar_mes(registros), tarjeta)
         nombre = "BCP (débito)" if tarjeta == "bcp" else "Interbank (crédito)" if tarjeta == "interbank" else "Efectivo"
-        return _formatear_resumen_categorias(gastos, f"{nombre} — {mes_actual}")
+        return _formatear_resumen_categorias(gastos, f"{nombre} — {mes_actual()}")
     except Exception as e:
         print(f"Error resumen tarjeta: {e}")
         return "❌ No se pudo obtener el resumen."
@@ -224,33 +241,88 @@ def obtener_total_gastado_tarjeta_mes(tarjeta: str) -> float:
 
 def editar_ultimo_gasto(categoria, monto, tarjeta, descripcion) -> tuple:
     try:
-        sheet = get_sheet()
-        todos = sheet.get_all_values()
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
         if len(todos) < 2:
             return False, "No hay gastos registrados."
-
-        ultima_fila = len(todos)  # índice 1-based en Sheets
-        fecha = todos[-1][0]
-        hora = todos[-1][1]
-
-        nuevos_valores = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual()]
-        sheet.update(range_name=f"A{ultima_fila}:G{ultima_fila}", values=[nuevos_valores], value_input_option="RAW")
-        return True, "ok"
+        return editar_fila(len(todos), categoria, monto, tarjeta, descripcion)
     except Exception as e:
         print(f"Error editar: {e}")
         return False, str(e)
 
 def borrar_ultimo_gasto() -> tuple:
     try:
-        sheet = get_sheet()
-        todos = sheet.get_all_values()
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
         if len(todos) < 2:
             return False, "No hay gastos registrados."
-
-        ultima_fila = len(todos)
-        info_gasto = " | ".join(str(v) for v in todos[-1])
-        sheet.delete_rows(ultima_fila)
-        return True, info_gasto
+        return borrar_fila(len(todos))
     except Exception as e:
         print(f"Error borrar: {e}")
+        return False, str(e)
+
+def obtener_resumen_dia() -> str:
+    """Resumen de los gastos de HOY."""
+    try:
+        registros = obtener_todos_los_gastos()
+        hoy = datetime.now().strftime("%d/%m/%Y")
+        gastos = [r for r in registros if str(r.get("Fecha", "")).strip() == hoy]
+        return _formatear_resumen_categorias(gastos, f"Hoy {hoy}")
+    except Exception as e:
+        print(f"Error resumen dia: {e}")
+        return "❌ No se pudo obtener el resumen de hoy."
+
+def obtener_ultimos(n=5):
+    """Devuelve los últimos n gastos como lista de (fila_en_sheet, registro_dict),
+    del más reciente al más antiguo. fila_en_sheet es 1-based (incluye encabezado)."""
+    try:
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
+        if len(todos) < 2:
+            return []
+        encab = todos[0]
+        resultado = []
+        for fila in range(len(todos), 1, -1):  # de la última fila hasta la 2
+            registro = dict(zip(encab, todos[fila - 1]))
+            resultado.append((fila, registro))
+            if len(resultado) >= n:
+                break
+        return resultado
+    except Exception as e:
+        print(f"Error obtener ultimos: {e}")
+        return []
+
+def borrar_fila(fila: int) -> tuple:
+    """Borra una fila específica (1-based, incluyendo encabezado en fila 1)."""
+    try:
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
+        if fila < 2 or fila > len(todos):
+            return False, "Ese gasto ya no existe."
+        info_gasto = " | ".join(str(v) for v in todos[fila - 1])
+        _con_reintentos(lambda: sheet.delete_rows(fila))
+        return True, info_gasto
+    except Exception as e:
+        print(f"Error borrar fila: {e}")
+        return False, str(e)
+
+def editar_fila(fila: int, categoria, monto, tarjeta, descripcion) -> tuple:
+    """Edita una fila específica conservando su Fecha y Hora; recalcula el Mes según la fecha."""
+    try:
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
+        if fila < 2 or fila > len(todos):
+            return False, "Ese gasto ya no existe."
+        fecha = todos[fila - 1][0]
+        hora = todos[fila - 1][1]
+        try:
+            mes = mes_actual(datetime.strptime(fecha, "%d/%m/%Y"))
+        except Exception:
+            mes = mes_actual()
+        nuevos_valores = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes]
+        _con_reintentos(lambda: sheet.update(
+            range_name=f"A{fila}:G{fila}", values=[nuevos_valores], value_input_option="RAW"))
+        return True, "ok"
+    except Exception as e:
+        print(f"Error editar fila: {e}")
         return False, str(e)
