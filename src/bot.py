@@ -226,6 +226,17 @@ def teclado_tarjetas() -> InlineKeyboardMarkup:
         [BOTON_CANCELAR],
     ])
 
+def teclado_categorias_detalle() -> InlineKeyboardMarkup:
+    """Botones de todas las categorías para consultar su detalle (comando /categoria)."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🍽️ Comida", callback_data="catdet:comida"),
+         InlineKeyboardButton("🚌 Transporte", callback_data="catdet:transporte")],
+        [InlineKeyboardButton("🎮 Entretenim.", callback_data="catdet:entretenimiento"),
+         InlineKeyboardButton("💡 Servicios", callback_data="catdet:servicios")],
+        [InlineKeyboardButton("🎉 Salidas", callback_data="catdet:salidas"),
+         InlineKeyboardButton("📦 Otros", callback_data="catdet:otros")],
+    ])
+
 def teclado_confirmar() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ Confirmar", callback_data="confirm"),
@@ -314,7 +325,11 @@ async def grafico(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def categoria(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
     if not context.args:
-        await update.message.reply_text("❗ Ejemplo: /categoria comida")
+        # Sin argumento: mostrar todas las categorías como botones
+        await update.message.reply_text(
+            "📂 *Categorías disponibles* — toca una para ver su detalle del mes:",
+            reply_markup=teclado_categorias_detalle(), parse_mode="Markdown"
+        )
         return
     cat = context.args[0].lower()
     if cat not in CATEGORIAS:
@@ -620,6 +635,15 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "✏️ Envíame el gasto corregido (ej: `25 bcp almuerzo con papas`) "
             "y reemplazaré ese registro.",
             parse_mode="Markdown"
+        )
+        return
+
+    # ── Ver detalle de una categoría (desde /categoria) ──
+    if data.startswith("catdet:"):
+        cat = data.split(":", 1)[1]
+        await query.edit_message_text(
+            obtener_total_categoria(cat), parse_mode="Markdown",
+            reply_markup=teclado_categorias_detalle()
         )
         return
 
