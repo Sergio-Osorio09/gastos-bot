@@ -1,0 +1,15 @@
+[Unit]
+Description=Bot de gastos (Telegram + Google Sheets)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__PROJECT_DIR__
+ExecStart=__PROJECT_DIR__/venv/bin/python src/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
