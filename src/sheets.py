@@ -11,22 +11,21 @@ SCOPES = [
 ]
 
 SPREADSHEET_ID = os.environ.get("SPREADSHEET_ID")
-HOJA_NOMBRE = "Gastos"
+HOJA_NOMBRE = "Movimientos"
 
-EMOJIS = {
-    "comida": "🍽️",
-    "transporte": "🚌",
-    "entretenimiento": "🎮",
-    "servicios": "💡",
-    "salidas": "🎉",
-    "otros": "📦",
-}
+# Encabezados, en el orden de columnas A..K
+ENCABEZADOS = [
+    "Fecha", "Hora", "Tipo", "Categoría", "Cuenta", "Método de pago",
+    "Monto", "Descripción", "Observaciones", "Mes", "Año",
+]
 
-EMOJIS_TARJETA = {
-    "bcp": "🏦",
-    "interbank": "💳",
-    "efectivo": "💵",
+EMOJIS_CAT = {
+    "Alimentación": "🍽️", "Transporte": "🚌", "Servicios": "💡", "Salud": "💊",
+    "Educación": "📚", "Entretenimiento": "🎮", "Ropa": "👕", "Otros": "📦",
+    "Sueldo": "💼", "Inversiones": "📈", "Negocios": "🏪", "Ahorro": "🐷",
 }
+EMOJIS_TIPO = {"Ingreso": "💰", "Gasto": "💸", "Ahorro": "🐷"}
+EMOJIS_CUENTA = {"BCP": "🏦", "Interbank": "💳", "Efectivo": "💵"}
 
 # Nombre de mes en español, fijo (NO depende del locale del sistema operativo).
 MESES_ES = {
@@ -40,8 +39,7 @@ def mes_actual(dt=None) -> str:
     return f"{MESES_ES[dt.month]} {dt.year}"
 
 def _con_reintentos(operacion, intentos=3, espera=1.0):
-    """Ejecuta una operación de red; si falla por error transitorio, reintenta.
-    Útil para tirones momentáneos de la API de Google (auth, conexión, lectura)."""
+    """Ejecuta una operación de red; si falla por error transitorio, reintenta."""
     ultima_exc = None
     for i in range(intentos):
         try:
@@ -59,269 +57,262 @@ def get_sheet():
     client = gspread.authorize(creds)
     return client.open_by_key(SPREADSHEET_ID).worksheet(HOJA_NOMBRE)
 
-def registrar_gasto(fecha, hora, categoria, monto, tarjeta, descripcion) -> bool:
-    """
-    Columnas: Fecha | Hora | Categoría | Monto | Tarjeta | Descripción | Mes
-    """
+# ── Escritura ───────────────────────────────────────────────────────────────
+
+def registrar_movimiento(fecha, hora, tipo, categoria, cuenta, metodo, monto, descripcion, observaciones="") -> bool:
+    """Columnas: Fecha|Hora|Tipo|Categoría|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año"""
     try:
         sheet = _con_reintentos(get_sheet)
-        fila = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes_actual()]
-        # RAW: guarda los valores como texto literal; evita que Sheets convierta
-        # "Mayo 2026" o la fecha a un formato distinto que luego no coincida al filtrar.
+        fila = [fecha, hora, tipo, categoria, cuenta, metodo, monto, descripcion,
+                observaciones, mes_actual(), datetime.now().year]
         sheet.append_row(fila, value_input_option="RAW")
         return True
     except Exception as e:
         print(f"Error al registrar: {e}")
         return False
 
-def obtener_todos_los_gastos():
-    """Columnas esperadas: Fecha, Hora, Categoría, Monto, Tarjeta, Descripción, Mes"""
+# ── Lectura / helpers ─────────────────────────────────────────────────────────
+
+def obtener_todos():
     sheet = _con_reintentos(get_sheet)
     return _con_reintentos(lambda: sheet.get_all_records())
 
-def obtener_gastos_mes():
-    """Registros del mes actual (para gráficos y reportes)."""
-    return _filtrar_mes(obtener_todos_los_gastos())
+def _monto(r) -> float:
+    try:
+        return float(r.get("Monto", 0) or 0)
+    except (ValueError, TypeError):
+        return 0.0
 
-def _filtrar_mes(registros):
+def _filtrar_mes(regs):
     objetivo = mes_actual().strip().lower()
-    return [r for r in registros if str(r.get("Mes", "")).strip().lower() == objetivo]
+    return [r for r in regs if str(r.get("Mes", "")).strip().lower() == objetivo]
 
-def _filtrar_tarjeta(registros, tarjeta):
-    return [r for r in registros if r.get("Tarjeta", "").lower() == tarjeta.lower()]
+def _por_tipo(regs, tipo):
+    return [r for r in regs if str(r.get("Tipo", "")).strip().lower() == tipo.lower()]
 
-def _formatear_resumen_categorias(gastos, titulo) -> str:
-    if not gastos:
-        return f"📭 No hay gastos en *{titulo}*."
-
-    total = sum(float(r.get("Monto", 0)) for r in gastos)
-    por_categoria = {}
+def _gastos_por_categoria(gastos):
+    por = {}
     for r in gastos:
-        cat = r.get("Categoría", "Otros")
-        por_categoria[cat] = por_categoria.get(cat, 0) + float(r.get("Monto", 0))
+        c = str(r.get("Categoría", "Otros")) or "Otros"
+        por[c] = por.get(c, 0) + _monto(r)
+    return por
 
-    lineas = [f"📊 *{titulo}*\n"]
-    for cat, subtotal in sorted(por_categoria.items(), key=lambda x: -x[1]):
-        emoji = EMOJIS.get(cat.lower(), "📦")
-        porcentaje = (subtotal / total * 100) if total > 0 else 0
-        lineas.append(f"{emoji} {cat}: S/ {subtotal:.2f} ({porcentaje:.0f}%)")
+def obtener_gastos_mes():
+    """Gastos del mes actual (para gráficos)."""
+    return _por_tipo(_filtrar_mes(obtener_todos()), "Gasto")
 
-    lineas.append(f"\n💰 *Total: S/ {total:.2f}*")
-    lineas.append(f"📝 {len(gastos)} transacciones")
-    return "\n".join(lineas)
+# ── Resúmenes ───────────────────────────────────────────────────────────────
 
 def obtener_resumen_mes() -> str:
+    """Mini-dashboard del mes: ingresos, gastos, ahorro, saldo, % ahorro, desglose."""
     try:
-        registros = obtener_todos_los_gastos()
-        gastos = _filtrar_mes(registros)
+        regs = _filtrar_mes(obtener_todos())
+        if not regs:
+            return f"📭 No hay movimientos en *{mes_actual()}*."
 
-        if not gastos:
-            return f"📭 No hay gastos en *{mes_actual()}*."
+        gastos_l = _por_tipo(regs, "Gasto")
+        ingresos = sum(_monto(r) for r in _por_tipo(regs, "Ingreso"))
+        gastos = sum(_monto(r) for r in gastos_l)
+        ahorro = sum(_monto(r) for r in _por_tipo(regs, "Ahorro"))
+        saldo = ingresos - gastos
+        pct = (ahorro / ingresos * 100) if ingresos > 0 else 0
 
-        total = sum(float(r.get("Monto", 0)) for r in gastos)
-        por_categoria = {}
-        por_tarjeta = {}
-        for r in gastos:
-            cat = r.get("Categoría", "Otros")
-            tar = r.get("Tarjeta", "EFECTIVO").upper()
-            monto = float(r.get("Monto", 0))
-            por_categoria[cat] = por_categoria.get(cat, 0) + monto
-            por_tarjeta[tar] = por_tarjeta.get(tar, 0) + monto
+        L = [f"📊 *Resumen de {mes_actual()}*\n"]
+        L.append(f"💰 Ingresos: S/ {ingresos:.2f}")
+        L.append(f"💸 Gastos: S/ {gastos:.2f}")
+        L.append(f"🐷 Ahorro: S/ {ahorro:.2f}")
+        L.append(f"⚖️ Saldo (ing−gas): S/ {saldo:.2f}")
+        L.append(f"📈 % de ahorro: {pct:.0f}%")
 
-        lineas = [f"📊 *Resumen de {mes_actual()}*\n"]
-        lineas.append("*Por categoría:*")
-        for cat, subtotal in sorted(por_categoria.items(), key=lambda x: -x[1]):
-            emoji = EMOJIS.get(cat.lower(), "📦")
-            porcentaje = (subtotal / total * 100) if total > 0 else 0
-            lineas.append(f"{emoji} {cat}: S/ {subtotal:.2f} ({porcentaje:.0f}%)")
+        if gastos_l:
+            L.append("\n*Gastos por categoría:*")
+            for c, v in sorted(_gastos_por_categoria(gastos_l).items(), key=lambda x: -x[1]):
+                e = EMOJIS_CAT.get(c, "📦")
+                p = (v / gastos * 100) if gastos > 0 else 0
+                L.append(f"{e} {c}: S/ {v:.2f} ({p:.0f}%)")
+            por_cuenta = {}
+            for r in gastos_l:
+                cu = str(r.get("Cuenta", "")) or "—"
+                por_cuenta[cu] = por_cuenta.get(cu, 0) + _monto(r)
+            L.append("\n*Gastos por cuenta:*")
+            for cu, v in sorted(por_cuenta.items(), key=lambda x: -x[1]):
+                L.append(f"{EMOJIS_CUENTA.get(cu, '💳')} {cu}: S/ {v:.2f}")
 
-        lineas.append("\n*Por tarjeta:*")
-        for tar, subtotal in sorted(por_tarjeta.items(), key=lambda x: -x[1]):
-            emoji = EMOJIS_TARJETA.get(tar.lower(), "💳")
-            lineas.append(f"{emoji} {tar}: S/ {subtotal:.2f}")
-
-        lineas.append(f"\n💰 *Total: S/ {total:.2f}*")
-        lineas.append(f"📝 {len(gastos)} transacciones")
-        return "\n".join(lineas)
+        L.append(f"\n📝 {len(regs)} movimientos")
+        return "\n".join(L)
     except Exception as e:
         print(f"Error resumen mes: {e}")
         return "❌ No se pudo obtener el resumen."
 
+def _formatear_periodo(movs, titulo) -> str:
+    if not movs:
+        return f"📭 No hay movimientos en *{titulo}*."
+    gastos_l = _por_tipo(movs, "Gasto")
+    ingresos = sum(_monto(r) for r in _por_tipo(movs, "Ingreso"))
+    gastos = sum(_monto(r) for r in gastos_l)
+    ahorro = sum(_monto(r) for r in _por_tipo(movs, "Ahorro"))
+
+    L = [f"📊 *{titulo}*\n"]
+    L.append(f"💰 Ingresos: S/ {ingresos:.2f}  ·  💸 Gastos: S/ {gastos:.2f}  ·  🐷 Ahorro: S/ {ahorro:.2f}")
+    if gastos_l:
+        L.append("\n*Gastos por categoría:*")
+        for c, v in sorted(_gastos_por_categoria(gastos_l).items(), key=lambda x: -x[1]):
+            e = EMOJIS_CAT.get(c, "📦")
+            p = (v / gastos * 100) if gastos > 0 else 0
+            L.append(f"{e} {c}: S/ {v:.2f} ({p:.0f}%)")
+    L.append(f"\n📝 {len(movs)} movimientos")
+    return "\n".join(L)
+
+def obtener_resumen_dia() -> str:
+    try:
+        hoy = datetime.now().strftime("%d/%m/%Y")
+        movs = [r for r in obtener_todos() if str(r.get("Fecha", "")).strip() == hoy]
+        return _formatear_periodo(movs, f"Hoy {hoy}")
+    except Exception as e:
+        print(f"Error dia: {e}")
+        return "❌ No se pudo obtener el resumen de hoy."
+
 def obtener_resumen_semana() -> str:
     try:
-        registros = obtener_todos_los_gastos()
         hoy = datetime.now()
-        hace_7_dias = hoy - timedelta(days=7)
-
-        gastos = []
-        for r in registros:
+        hace7 = hoy - timedelta(days=7)
+        movs = []
+        for r in obtener_todos():
             try:
-                fecha = datetime.strptime(r.get("Fecha", ""), "%d/%m/%Y")
-                if hace_7_dias <= fecha <= hoy:
-                    gastos.append(r)
-            except:
+                f = datetime.strptime(str(r.get("Fecha", "")), "%d/%m/%Y")
+                if hace7 <= f <= hoy:
+                    movs.append(r)
+            except Exception:
                 continue
-
-        return _formatear_resumen_categorias(gastos, "Últimos 7 días")
+        return _formatear_periodo(movs, "Últimos 7 días")
     except Exception as e:
-        print(f"Error resumen semana: {e}")
+        print(f"Error semana: {e}")
         return "❌ No se pudo obtener el resumen."
 
 def obtener_total_categoria(categoria: str) -> str:
     try:
-        registros = obtener_todos_los_gastos()
-        objetivo_mes = mes_actual().strip().lower()
-        gastos = [
-            r for r in registros
-            if str(r.get("Mes", "")).strip().lower() == objetivo_mes
-            and r.get("Categoría", "").lower() == categoria.lower()
+        objetivo = mes_actual().strip().lower()
+        movs = [
+            r for r in obtener_todos()
+            if str(r.get("Mes", "")).strip().lower() == objetivo
+            and str(r.get("Categoría", "")).strip().lower() == categoria.lower()
         ]
-
-        if not gastos:
-            return f"{EMOJIS.get(categoria, '📦')} Sin gastos en *{categoria}* este mes."
-
-        total = sum(float(r.get("Monto", 0)) for r in gastos)
-        emoji = EMOJIS.get(categoria.lower(), "📦")
-
-        lineas = [f"{emoji} *{categoria.capitalize()} — {mes_actual()}*\n"]
-        for r in gastos[-10:]:
-            tar = r.get("Tarjeta", "EFECTIVO")
-            lineas.append(f"• {r['Fecha']} — S/ {float(r['Monto']):.2f} — {tar} — {r['Descripción']}")
-
-        if len(gastos) > 10:
-            lineas.append(f"_...y {len(gastos)-10} más_")
-
-        lineas.append(f"\n💰 *Total: S/ {total:.2f}* ({len(gastos)} gastos)")
-        return "\n".join(lineas)
+        e = EMOJIS_CAT.get(categoria, "📦")
+        if not movs:
+            return f"{e} Sin movimientos en *{categoria}* este mes."
+        total = sum(_monto(r) for r in movs)
+        L = [f"{e} *{categoria} — {mes_actual()}*\n"]
+        for r in movs[-12:]:
+            L.append(f"• {r.get('Fecha','')} — S/ {_monto(r):.2f} — {r.get('Cuenta','')} — {r.get('Descripción','')}")
+        if len(movs) > 12:
+            L.append(f"_...y {len(movs)-12} más_")
+        L.append(f"\n💰 *Total: S/ {total:.2f}* ({len(movs)} mov.)")
+        return "\n".join(L)
     except Exception as e:
         print(f"Error categoria: {e}")
         return "❌ No se pudo obtener el detalle."
 
-def obtener_resumen_tarjeta(tarjeta: str) -> str:
+def obtener_resumen_cuenta(cuenta: str) -> str:
     try:
-        registros = obtener_todos_los_gastos()
-        gastos = _filtrar_tarjeta(_filtrar_mes(registros), tarjeta)
-        nombre = "BCP (débito)" if tarjeta == "bcp" else "Interbank (crédito)" if tarjeta == "interbank" else "Efectivo"
-        return _formatear_resumen_categorias(gastos, f"{nombre} — {mes_actual()}")
+        movs = [r for r in _filtrar_mes(obtener_todos())
+                if str(r.get("Cuenta", "")).strip().lower() == cuenta.lower()]
+        return _formatear_periodo(movs, f"{cuenta} — {mes_actual()}")
     except Exception as e:
-        print(f"Error resumen tarjeta: {e}")
+        print(f"Error cuenta: {e}")
         return "❌ No se pudo obtener el resumen."
 
-def obtener_resumen_tarjeta_desde(tarjeta: str, fecha_desde_str: str) -> str:
+def obtener_resumen_cuenta_desde(cuenta: str, fecha_desde_str: str) -> str:
     try:
-        registros = obtener_todos_los_gastos()
-        # Parsear fecha "DD/MM" → agregar año actual
         anio = datetime.now().year
-        fecha_desde = datetime.strptime(f"{fecha_desde_str}/{anio}", "%d/%m/%Y")
+        desde = datetime.strptime(f"{fecha_desde_str}/{anio}", "%d/%m/%Y")
         hoy = datetime.now()
-
-        gastos = []
-        for r in _filtrar_tarjeta(registros, tarjeta):
-            try:
-                fecha = datetime.strptime(r.get("Fecha", ""), "%d/%m/%Y")
-                if fecha_desde <= fecha <= hoy:
-                    gastos.append(r)
-            except:
+        movs = []
+        for r in obtener_todos():
+            if str(r.get("Cuenta", "")).strip().lower() != cuenta.lower():
                 continue
-
-        nombre = "BCP (débito)" if tarjeta == "bcp" else "Interbank (crédito)" if tarjeta == "interbank" else "Efectivo"
-        titulo = f"{nombre} desde {fecha_desde_str}"
-        return _formatear_resumen_categorias(gastos, titulo)
+            try:
+                f = datetime.strptime(str(r.get("Fecha", "")), "%d/%m/%Y")
+                if desde <= f <= hoy:
+                    movs.append(r)
+            except Exception:
+                continue
+        return _formatear_periodo(movs, f"{cuenta} desde {fecha_desde_str}")
     except Exception as e:
-        print(f"Error resumen tarjeta desde: {e}")
+        print(f"Error cuenta desde: {e}")
         return "❌ Formato de fecha incorrecto. Usa DD/MM. Ejemplo: /bcp 01/05"
 
-def obtener_total_gastado_tarjeta_mes(tarjeta: str) -> float:
+def obtener_total_gastado_cuenta_mes(cuenta: str) -> float:
     try:
-        registros = obtener_todos_los_gastos()
-        gastos = _filtrar_tarjeta(_filtrar_mes(registros), tarjeta)
-        return sum(float(r.get("Monto", 0)) for r in gastos)
-    except:
+        movs = [r for r in _por_tipo(_filtrar_mes(obtener_todos()), "Gasto")
+                if str(r.get("Cuenta", "")).strip().lower() == cuenta.lower()]
+        return sum(_monto(r) for r in movs)
+    except Exception:
         return 0.0
 
-def editar_ultimo_gasto(categoria, monto, tarjeta, descripcion) -> tuple:
-    try:
-        sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
-        if len(todos) < 2:
-            return False, "No hay gastos registrados."
-        return editar_fila(len(todos), categoria, monto, tarjeta, descripcion)
-    except Exception as e:
-        print(f"Error editar: {e}")
-        return False, str(e)
-
-def borrar_ultimo_gasto() -> tuple:
-    try:
-        sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
-        if len(todos) < 2:
-            return False, "No hay gastos registrados."
-        return borrar_fila(len(todos))
-    except Exception as e:
-        print(f"Error borrar: {e}")
-        return False, str(e)
-
-def obtener_resumen_dia() -> str:
-    """Resumen de los gastos de HOY."""
-    try:
-        registros = obtener_todos_los_gastos()
-        hoy = datetime.now().strftime("%d/%m/%Y")
-        gastos = [r for r in registros if str(r.get("Fecha", "")).strip() == hoy]
-        return _formatear_resumen_categorias(gastos, f"Hoy {hoy}")
-    except Exception as e:
-        print(f"Error resumen dia: {e}")
-        return "❌ No se pudo obtener el resumen de hoy."
+# ── Edición / borrado por fila ─────────────────────────────────────────────────
 
 def obtener_ultimos(n=5):
-    """Devuelve los últimos n gastos como lista de (fila_en_sheet, registro_dict),
-    del más reciente al más antiguo. fila_en_sheet es 1-based (incluye encabezado)."""
+    """Últimos n movimientos como lista de (fila_en_sheet, registro_dict), del más reciente al más antiguo."""
     try:
         sheet = _con_reintentos(get_sheet)
         todos = _con_reintentos(lambda: sheet.get_all_values())
         if len(todos) < 2:
             return []
-        encab = todos[0]
-        resultado = []
-        for fila in range(len(todos), 1, -1):  # de la última fila hasta la 2
-            registro = dict(zip(encab, todos[fila - 1]))
-            resultado.append((fila, registro))
-            if len(resultado) >= n:
+        enc = todos[0]
+        res = []
+        for fila in range(len(todos), 1, -1):
+            res.append((fila, dict(zip(enc, todos[fila - 1]))))
+            if len(res) >= n:
                 break
-        return resultado
+        return res
     except Exception as e:
-        print(f"Error obtener ultimos: {e}")
+        print(f"Error ultimos: {e}")
         return []
 
+def fila_ultimo():
+    try:
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
+        return len(todos) if len(todos) >= 2 else None
+    except Exception:
+        return None
+
 def borrar_fila(fila: int) -> tuple:
-    """Borra una fila específica (1-based, incluyendo encabezado en fila 1)."""
     try:
         sheet = _con_reintentos(get_sheet)
         todos = _con_reintentos(lambda: sheet.get_all_values())
         if fila < 2 or fila > len(todos):
-            return False, "Ese gasto ya no existe."
-        info_gasto = " | ".join(str(v) for v in todos[fila - 1])
+            return False, "Ese movimiento ya no existe."
+        info = " | ".join(str(v) for v in todos[fila - 1][:8])
         _con_reintentos(lambda: sheet.delete_rows(fila))
-        return True, info_gasto
+        return True, info
     except Exception as e:
         print(f"Error borrar fila: {e}")
         return False, str(e)
 
-def editar_fila(fila: int, categoria, monto, tarjeta, descripcion) -> tuple:
-    """Edita una fila específica conservando su Fecha y Hora; recalcula el Mes según la fecha."""
+def borrar_ultimo() -> tuple:
+    fila = fila_ultimo()
+    if not fila:
+        return False, "No hay movimientos registrados."
+    return borrar_fila(fila)
+
+def editar_fila(fila: int, tipo, categoria, cuenta, metodo, monto, descripcion, observaciones="") -> tuple:
+    """Edita una fila conservando su Fecha y Hora; recalcula Mes y Año según la fecha."""
     try:
         sheet = _con_reintentos(get_sheet)
         todos = _con_reintentos(lambda: sheet.get_all_values())
         if fila < 2 or fila > len(todos):
-            return False, "Ese gasto ya no existe."
+            return False, "Ese movimiento ya no existe."
         fecha = todos[fila - 1][0]
-        hora = todos[fila - 1][1]
+        hora = todos[fila - 1][1] if len(todos[fila - 1]) > 1 else ""
         try:
-            mes = mes_actual(datetime.strptime(fecha, "%d/%m/%Y"))
+            dt = datetime.strptime(fecha, "%d/%m/%Y")
+            mes, anio = mes_actual(dt), dt.year
         except Exception:
-            mes = mes_actual()
-        nuevos_valores = [fecha, hora, categoria.capitalize(), monto, tarjeta.upper(), descripcion, mes]
+            mes, anio = mes_actual(), datetime.now().year
+        nuevos = [fecha, hora, tipo, categoria, cuenta, metodo, monto, descripcion, observaciones, mes, anio]
         _con_reintentos(lambda: sheet.update(
-            range_name=f"A{fila}:G{fila}", values=[nuevos_valores], value_input_option="RAW"))
+            range_name=f"A{fila}:K{fila}", values=[nuevos], value_input_option="RAW"))
         return True, "ok"
     except Exception as e:
         print(f"Error editar fila: {e}")
