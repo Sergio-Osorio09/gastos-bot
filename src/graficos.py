@@ -7,13 +7,15 @@ import matplotlib.pyplot as plt
 
 import sheets
 
-# Colores por categoría (consistentes con los emojis del bot)
+# Colores por categoría (consistentes con las categorías de gasto del bot)
 COLORES = {
-    "Comida": "#E74C3C",
+    "Alimentación": "#E74C3C",
     "Transporte": "#3498DB",
-    "Entretenimiento": "#9B59B6",
     "Servicios": "#F1C40F",
-    "Salidas": "#E67E22",
+    "Salud": "#1ABC9C",
+    "Educación": "#2ECC71",
+    "Entretenimiento": "#9B59B6",
+    "Ropa": "#E67E22",
     "Otros": "#95A5A6",
 }
 
