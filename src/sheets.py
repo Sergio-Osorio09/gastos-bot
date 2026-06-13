@@ -19,14 +19,6 @@ ENCABEZADOS = [
     "Monto", "Descripción", "Observaciones", "Mes", "Año",
 ]
 
-EMOJIS_CAT = {
-    "Alimentación": "🍽️", "Transporte": "🚌", "Servicios": "💡", "Salud": "💊",
-    "Educación": "📚", "Entretenimiento": "🎮", "Ropa": "👕", "Otros": "📦",
-    "Sueldo": "💼", "Inversiones": "📈", "Negocios": "🏪", "Ahorro": "🐷",
-}
-EMOJIS_TIPO = {"Ingreso": "💰", "Gasto": "💸", "Ahorro": "🐷"}
-EMOJIS_CUENTA = {"BCP": "🏦", "Interbank": "💳", "Efectivo": "💵"}
-
 # Nombre de mes en español, fijo (NO depende del locale del sistema operativo).
 MESES_ES = {
     1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
@@ -108,7 +100,7 @@ def obtener_resumen_mes() -> str:
     try:
         regs = _filtrar_mes(obtener_todos())
         if not regs:
-            return f"📭 No hay movimientos en *{mes_actual()}*."
+            return f"No hay movimientos en *{mes_actual()}*."
 
         gastos_l = _por_tipo(regs, "Gasto")
         ingresos = sum(_monto(r) for r in _por_tipo(regs, "Ingreso"))
@@ -117,50 +109,48 @@ def obtener_resumen_mes() -> str:
         saldo = ingresos - gastos
         pct = (ahorro / ingresos * 100) if ingresos > 0 else 0
 
-        L = [f"📊 *Resumen de {mes_actual()}*\n"]
-        L.append(f"💰 Ingresos: S/ {ingresos:.2f}")
-        L.append(f"💸 Gastos: S/ {gastos:.2f}")
-        L.append(f"🐷 Ahorro: S/ {ahorro:.2f}")
-        L.append(f"⚖️ Saldo (ing−gas): S/ {saldo:.2f}")
-        L.append(f"📈 % de ahorro: {pct:.0f}%")
+        L = [f"*Resumen de {mes_actual()}*\n"]
+        L.append(f"Ingresos: S/ {ingresos:.2f}")
+        L.append(f"Gastos: S/ {gastos:.2f}")
+        L.append(f"Ahorro: S/ {ahorro:.2f}")
+        L.append(f"Saldo (ing−gas): S/ {saldo:.2f}")
+        L.append(f"% de ahorro: {pct:.0f}%")
 
         if gastos_l:
             L.append("\n*Gastos por categoría:*")
             for c, v in sorted(_gastos_por_categoria(gastos_l).items(), key=lambda x: -x[1]):
-                e = EMOJIS_CAT.get(c, "📦")
                 p = (v / gastos * 100) if gastos > 0 else 0
-                L.append(f"{e} {c}: S/ {v:.2f} ({p:.0f}%)")
+                L.append(f"{c}: S/ {v:.2f} ({p:.0f}%)")
             por_cuenta = {}
             for r in gastos_l:
                 cu = str(r.get("Cuenta", "")) or "—"
                 por_cuenta[cu] = por_cuenta.get(cu, 0) + _monto(r)
             L.append("\n*Gastos por cuenta:*")
             for cu, v in sorted(por_cuenta.items(), key=lambda x: -x[1]):
-                L.append(f"{EMOJIS_CUENTA.get(cu, '💳')} {cu}: S/ {v:.2f}")
+                L.append(f"{cu}: S/ {v:.2f}")
 
-        L.append(f"\n📝 {len(regs)} movimientos")
+        L.append(f"\n{len(regs)} movimientos")
         return "\n".join(L)
     except Exception as e:
         print(f"Error resumen mes: {e}")
-        return "❌ No se pudo obtener el resumen."
+        return "No se pudo obtener el resumen."
 
 def _formatear_periodo(movs, titulo) -> str:
     if not movs:
-        return f"📭 No hay movimientos en *{titulo}*."
+        return f"No hay movimientos en *{titulo}*."
     gastos_l = _por_tipo(movs, "Gasto")
     ingresos = sum(_monto(r) for r in _por_tipo(movs, "Ingreso"))
     gastos = sum(_monto(r) for r in gastos_l)
     ahorro = sum(_monto(r) for r in _por_tipo(movs, "Ahorro"))
 
-    L = [f"📊 *{titulo}*\n"]
-    L.append(f"💰 Ingresos: S/ {ingresos:.2f}  ·  💸 Gastos: S/ {gastos:.2f}  ·  🐷 Ahorro: S/ {ahorro:.2f}")
+    L = [f"*{titulo}*\n"]
+    L.append(f"Ingresos: S/ {ingresos:.2f}  ·  Gastos: S/ {gastos:.2f}  ·  Ahorro: S/ {ahorro:.2f}")
     if gastos_l:
         L.append("\n*Gastos por categoría:*")
         for c, v in sorted(_gastos_por_categoria(gastos_l).items(), key=lambda x: -x[1]):
-            e = EMOJIS_CAT.get(c, "📦")
             p = (v / gastos * 100) if gastos > 0 else 0
-            L.append(f"{e} {c}: S/ {v:.2f} ({p:.0f}%)")
-    L.append(f"\n📝 {len(movs)} movimientos")
+            L.append(f"{c}: S/ {v:.2f} ({p:.0f}%)")
+    L.append(f"\n{len(movs)} movimientos")
     return "\n".join(L)
 
 def obtener_resumen_dia() -> str:
@@ -170,7 +160,7 @@ def obtener_resumen_dia() -> str:
         return _formatear_periodo(movs, f"Hoy {hoy}")
     except Exception as e:
         print(f"Error dia: {e}")
-        return "❌ No se pudo obtener el resumen de hoy."
+        return "No se pudo obtener el resumen de hoy."
 
 def obtener_resumen_semana() -> str:
     try:
@@ -187,7 +177,7 @@ def obtener_resumen_semana() -> str:
         return _formatear_periodo(movs, "Últimos 7 días")
     except Exception as e:
         print(f"Error semana: {e}")
-        return "❌ No se pudo obtener el resumen."
+        return "No se pudo obtener el resumen."
 
 def obtener_total_categoria(categoria: str) -> str:
     try:
@@ -197,20 +187,19 @@ def obtener_total_categoria(categoria: str) -> str:
             if str(r.get("Mes", "")).strip().lower() == objetivo
             and str(r.get("Categoría", "")).strip().lower() == categoria.lower()
         ]
-        e = EMOJIS_CAT.get(categoria, "📦")
         if not movs:
-            return f"{e} Sin movimientos en *{categoria}* este mes."
+            return f"Sin movimientos en *{categoria}* este mes."
         total = sum(_monto(r) for r in movs)
-        L = [f"{e} *{categoria} — {mes_actual()}*\n"]
+        L = [f"*{categoria} — {mes_actual()}*\n"]
         for r in movs[-12:]:
             L.append(f"• {r.get('Fecha','')} — S/ {_monto(r):.2f} — {r.get('Cuenta','')} — {r.get('Descripción','')}")
         if len(movs) > 12:
             L.append(f"_...y {len(movs)-12} más_")
-        L.append(f"\n💰 *Total: S/ {total:.2f}* ({len(movs)} mov.)")
+        L.append(f"\n*Total: S/ {total:.2f}* ({len(movs)} mov.)")
         return "\n".join(L)
     except Exception as e:
         print(f"Error categoria: {e}")
-        return "❌ No se pudo obtener el detalle."
+        return "No se pudo obtener el detalle."
 
 def obtener_resumen_cuenta(cuenta: str) -> str:
     try:
@@ -219,7 +208,7 @@ def obtener_resumen_cuenta(cuenta: str) -> str:
         return _formatear_periodo(movs, f"{cuenta} — {mes_actual()}")
     except Exception as e:
         print(f"Error cuenta: {e}")
-        return "❌ No se pudo obtener el resumen."
+        return "No se pudo obtener el resumen."
 
 def obtener_resumen_cuenta_desde(cuenta: str, fecha_desde_str: str) -> str:
     try:
@@ -239,7 +228,7 @@ def obtener_resumen_cuenta_desde(cuenta: str, fecha_desde_str: str) -> str:
         return _formatear_periodo(movs, f"{cuenta} desde {fecha_desde_str}")
     except Exception as e:
         print(f"Error cuenta desde: {e}")
-        return "❌ Formato de fecha incorrecto. Usa DD/MM. Ejemplo: /bcp 01/05"
+        return "Formato de fecha incorrecto. Usa DD/MM. Ejemplo: /bcp 01/05"
 
 def obtener_total_gastado_cuenta_mes(cuenta: str) -> float:
     try:

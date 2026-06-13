@@ -1,4 +1,4 @@
-# 🤖 Bot de Gastos — Guía de instalación completa
+# Bot de Gastos — Guía de instalación completa
 
 ## Estructura del proyecto
 
@@ -99,7 +99,7 @@ En Railway, ve a tu proyecto → pestaña **Variables** y agrega:
 | `SPREADSHEET_ID` | El ID de tu Google Sheet |
 | `GOOGLE_CREDENTIALS_JSON` | El contenido completo del archivo JSON (todo en una línea) |
 
-> ⚠️ Para el JSON: ábrelo con un editor de texto, selecciona todo y pégalo tal cual en Railway.
+> Nota: para el JSON, ábrelo con un editor de texto, selecciona todo y pégalo tal cual en Railway.
 
 ---
 

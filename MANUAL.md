@@ -100,7 +100,7 @@ Ejemplo de fila:
 | `interbank` | Crédito | S/ 150.00 |
 | `efectivo` | — | Sin límite |
 
-Alertas automáticas al llegar al 80% (⚠️) y al 100% (🚨) del presupuesto.
+Alertas automáticas al llegar al 80% y al 100% del presupuesto.
 
 ---
 
@@ -187,13 +187,13 @@ registrar_gasto("31/05/2026", "14:32", "comida", 12.50, "bcp", "almuerzo")
         ▼
 alerta_presupuesto("bcp")
   → obtener_total_gastado_tarjeta_mes("bcp") → ej: 120.0
-  → 120/150 = 80% → envía ⚠️ alerta
+  → 120/150 = 80% → envía alerta
         │
         ▼
 Respuesta al usuario:
-  ✅ Gasto registrado
-  📂 Comida · 💳 BCP débito
-  💰 S/ 12.50 · 📝 almuerzo
+  Gasto registrado
+  Comida · BCP débito
+  S/ 12.50 · almuerzo
 ```
 
 ---
@@ -219,7 +219,7 @@ python src/bot.py
 2. Railway → "New Project" → "Deploy from GitHub repo"
 3. Pestaña **Variables** → agregar las 4 variables
 4. Railway detecta el `Procfile` y levanta automáticamente
-5. Verificar en **Deployments** que el estado sea ✅
+5. Verificar en **Deployments** que el estado sea correcto
 
 ---
 

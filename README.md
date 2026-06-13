@@ -1,4 +1,4 @@
-# 💰 Gastos Bot
+# Gastos Bot
 
 Bot de Telegram para registrar **finanzas personales** (ingresos, gastos y ahorro) directamente en una hoja de **Google Sheets**, con flujo conversacional por botones, dashboard mensual, gráficos, presupuestos con alertas y resumen semanal automático.
 
@@ -6,14 +6,14 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 
 ---
 
-## ✨ Características
+## Características
 
-- **Registro en lenguaje natural** — envías `30 pollo a la brasa` y el bot te guía con botones para completar Tipo → Categoría → Cuenta → Confirmación.
-- **Auto-detección** de categoría por palabras clave (ej. *taxi* → Transporte, *netflix* → Entretenimiento).
-- **Tres tipos de movimiento:** Gasto · Ingreso · Ahorro.
+- **Registro en lenguaje natural** — envías `30 pollo a la brasa` y el bot te guía con botones para completar Tipo, Categoría, Cuenta y Confirmación.
+- **Auto-detección** de categoría por palabras clave (ej. *taxi* -> Transporte, *netflix* -> Entretenimiento).
+- **Tres tipos de movimiento:** Gasto, Ingreso, Ahorro.
 - **Cuentas:** BCP (débito), Interbank (crédito) y Efectivo, con método de pago asignado automáticamente.
 - **Dashboard del mes** (`/mes`): ingresos, gastos, ahorro, saldo, % de ahorro y desglose por categoría y por cuenta.
-- **Gráficos** (`/grafico`): torta por categoría + barras por día (matplotlib).
+- **Gráficos** (`/grafico`): torta por categoría y barras por día (matplotlib).
 - **Presupuestos por cuenta** con alertas automáticas al 80 % y 100 % del límite.
 - **Editar / borrar** cualquiera de los últimos movimientos con botones (`/ultimos`).
 - **Resumen semanal automático** cada domingo (vía `job-queue`).
@@ -21,7 +21,7 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 
 ---
 
-## 🧱 Stack
+## Stack
 
 | Componente | Tecnología |
 |------------|------------|
@@ -33,7 +33,7 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 
 ---
 
-## 📂 Estructura
+## Estructura
 
 ```
 gastos-bot/
@@ -54,7 +54,7 @@ gastos-bot/
 
 ---
 
-## ⚙️ Configuración
+## Configuración
 
 El bot se configura con **4 variables de entorno** en un archivo `.env` (copia `.env.example`):
 
@@ -70,7 +70,7 @@ GOOGLE_CREDENTIALS_JSON={"type":"service_account", ... }
 - **`SPREADSHEET_ID`** — el ID que aparece en la URL del Google Sheet.
 - **`GOOGLE_CREDENTIALS_JSON`** — el JSON completo de la **service account** de Google Cloud (en una sola línea). Comparte el Sheet con el email de esa service account.
 
-> ⚠️ **Nunca subas el `.env` ni el JSON de credenciales al repositorio.** Ya están en `.gitignore`.
+> Importante: nunca subas el `.env` ni el JSON de credenciales al repositorio. Ya están en `.gitignore`.
 
 ### La hoja de Google Sheets
 
@@ -84,7 +84,7 @@ Fecha | Hora | Tipo | Categoría | Cuenta | Método de pago | Monto | Descripci�
 
 ---
 
-## 🚀 Ejecutar en local
+## Ejecutar en local
 
 ```bash
 # 1. Clonar y entrar
@@ -107,11 +107,11 @@ python src/bot.py
 
 Verás `Bot corriendo...` y podrás hablarle al bot por Telegram.
 
-> ⚠️ **Solo una instancia puede hacer polling a la vez.** Si el bot ya corre en un servidor, deténlo antes de arrancarlo en local o Telegram devolverá `409 Conflict`.
+> Nota: solo una instancia puede hacer polling a la vez. Si el bot ya corre en un servidor, deténlo antes de arrancarlo en local o Telegram devolverá `409 Conflict`.
 
 ---
 
-## ☁️ Despliegue 24/7 (Oracle Cloud Always Free / Ubuntu)
+## Despliegue 24/7 (Oracle Cloud Always Free / Ubuntu)
 
 En una VM Ubuntu:
 
@@ -136,22 +136,22 @@ sudo systemctl stop gastos-bot       # Detener
 
 ---
 
-## 📋 Comandos
+## Comandos
 
 **Registrar un movimiento:** envía el monto y una descripción; el bot pregunta lo que falte con botones.
-- `30 pollo a la brasa` → eliges tipo/categoría/cuenta tocando.
-- `15.50 bcp almuerzo` → si incluyes la cuenta, se salta ese paso.
+- `30 pollo a la brasa` -> eliges tipo/categoría/cuenta tocando.
+- `15.50 bcp almuerzo` -> si incluyes la cuenta, se salta ese paso.
 
 | Comando | Descripción |
 |---------|-------------|
 | `/hoy` | Movimientos de hoy |
 | `/mes` | Dashboard del mes (ingresos, gastos, ahorro, saldo, % ahorro) |
 | `/semana` | Últimos 7 días |
-| `/grafico` | 📊 Gráfico visual del mes |
+| `/grafico` | Gráfico visual del mes |
 | `/categoria` | Detalle por categoría (con botones) |
 | `/bcp` · `/interbank` · `/efectivo` | Resumen de la cuenta este mes (`/bcp DD/MM` desde una fecha) |
 | `/presupuesto` | Ver estado · `/presupuesto bcp 200` fijar · `/presupuesto efectivo off` quitar |
-| `/ultimos` | Últimos 5 movimientos con botones ✏️ / 🗑️ |
+| `/ultimos` | Últimos 5 movimientos con botones de editar / borrar |
 | `/editar` · `/borrar` | Editar / borrar el último movimiento |
 | `/ayuda` | Ver la ayuda |
 
@@ -159,13 +159,13 @@ sudo systemctl stop gastos-bot       # Detener
 
 ---
 
-## 🔒 Seguridad
+## Seguridad
 
 - El bot **solo responde al `TELEGRAM_CHAT_ID` autorizado**; ignora a cualquier otro usuario.
 - Secretos (`.env`, credenciales `*.json`) están en `.gitignore` y **nunca** deben subirse al repo.
 
 ---
 
-## 📝 Licencia
+## Licencia
 
 Proyecto personal. Sin licencia explícita — todos los derechos reservados por el autor.
