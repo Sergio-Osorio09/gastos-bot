@@ -1,4 +1,4 @@
-"""Generación de gráficos de gastos (imagen PNG) para enviar por Telegram."""
+"""Generación de gráficos de movimientos (imagen PNG) para enviar por Telegram."""
 import tempfile
 
 import matplotlib
@@ -7,61 +7,47 @@ import matplotlib.pyplot as plt
 
 import sheets
 
-# Colores por categoría (consistentes con las categorías de gasto del bot)
-COLORES = {
-    "Alimentación": "#E74C3C",
-    "Transporte": "#3498DB",
-    "Servicios": "#F1C40F",
-    "Salud": "#1ABC9C",
-    "Educación": "#2ECC71",
-    "Entretenimiento": "#9B59B6",
-    "Ropa": "#E67E22",
-    "Otros": "#95A5A6",
-}
-
 def generar_grafico_mes():
-    """Genera un PNG con torta por categoría + barras por día del mes actual.
-    Devuelve la ruta del archivo temporal, o None si no hay gastos este mes."""
-    gastos = sheets.obtener_gastos_mes()
-    if not gastos:
+    """Genera un PNG con Ingresos/Gastos/Ahorro + gastos por día del mes actual.
+    Devuelve la ruta del archivo temporal, o None si no hay movimientos este mes."""
+    movs = sheets.obtener_movimientos_mes()
+    if not movs:
         return None
 
-    por_categoria = {}
+    ingresos = sum(sheets._monto(r) for r in sheets._por_tipo(movs, "Ingreso"))
+    gastos_l = sheets._por_tipo(movs, "Gasto")
+    gastos = sum(sheets._monto(r) for r in gastos_l)
+    ahorro = sum(sheets._monto(r) for r in sheets._por_tipo(movs, "Ahorro"))
+
     por_dia = {}
-    for r in gastos:
-        try:
-            monto = float(r.get("Monto", 0) or 0)
-        except (ValueError, TypeError):
-            continue
-        cat = str(r.get("Categoría", "Otros")).strip() or "Otros"
-        por_categoria[cat] = por_categoria.get(cat, 0) + monto
+    for r in gastos_l:
         fecha = str(r.get("Fecha", "")).strip()
         dia = fecha[:2] if len(fecha) >= 2 else "?"
-        por_dia[dia] = por_dia.get(dia, 0) + monto
+        por_dia[dia] = por_dia.get(dia, 0) + sheets._monto(r)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
-    total = sum(por_categoria.values()) or 1
 
-    # ── Torta por categoría ──
-    cats = list(por_categoria.keys())
-    valores = [por_categoria[c] for c in cats]
-    colores = [COLORES.get(c, "#7F8C8D") for c in cats]
-    ax1.pie(
-        valores, labels=cats, colors=colores, startangle=90,
-        autopct=lambda p: f"S/ {p * total / 100:.0f}",
-        textprops={"fontsize": 10},
-    )
-    ax1.set_title(f"Gastos por categoría · {sheets.mes_actual()}", fontsize=13, fontweight="bold")
+    # ── Ingresos / Gastos / Ahorro ──
+    etiquetas = ["Ingresos", "Gastos", "Ahorro"]
+    valores = [ingresos, gastos, ahorro]
+    colores = ["#2E9E5B", "#E74C3C", "#4C72B0"]
+    barras = ax1.bar(etiquetas, valores, color=colores)
+    ax1.set_title(f"Resumen · {sheets.mes_actual()}", fontsize=13, fontweight="bold")
+    ax1.set_ylabel("S/")
+    ax1.grid(axis="y", alpha=0.3)
+    for b, v in zip(barras, valores):
+        ax1.text(b.get_x() + b.get_width() / 2, v, f"S/ {v:.0f}", ha="center", va="bottom", fontsize=10)
 
-    # ── Barras por día ──
+    # ── Gastos por día ──
     dias = sorted(por_dia.keys(), key=lambda d: int(d) if d.isdigit() else 99)
-    ax2.bar(dias, [por_dia[d] for d in dias], color="#4C72B0")
+    ax2.bar(dias, [por_dia[d] for d in dias], color="#E67E22")
     ax2.set_title("Gastos por día", fontsize=13, fontweight="bold")
     ax2.set_xlabel("Día del mes")
     ax2.set_ylabel("S/")
     ax2.grid(axis="y", alpha=0.3)
 
-    fig.suptitle(f"Total del mes: S/ {sum(por_categoria.values()):.2f}", fontsize=12)
+    saldo = ingresos - gastos
+    fig.suptitle(f"Saldo del mes (ingresos - gastos): S/ {saldo:.2f}", fontsize=12)
     fig.tight_layout(rect=[0, 0, 1, 0.96])
 
     tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)

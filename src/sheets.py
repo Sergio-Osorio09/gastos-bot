@@ -13,13 +13,12 @@ SCOPES = [
 SPREADSHEET_ID = os.environ.get("SPREADSHEET_ID")
 HOJA_NOMBRE = "Movimientos"
 
-# Encabezados, en el orden de columnas A..K
+# Encabezados, en el orden de columnas A..J (sin categoría)
 ENCABEZADOS = [
-    "Fecha", "Hora", "Tipo", "Categoría", "Cuenta", "Método de pago",
+    "Fecha", "Hora", "Tipo", "Cuenta", "Método de pago",
     "Monto", "Descripción", "Observaciones", "Mes", "Año",
 ]
 
-# Nombre de mes en español, fijo (NO depende del locale del sistema operativo).
 MESES_ES = {
     1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
     7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
@@ -51,11 +50,11 @@ def get_sheet():
 
 # ── Escritura ───────────────────────────────────────────────────────────────
 
-def registrar_movimiento(fecha, hora, tipo, categoria, cuenta, metodo, monto, descripcion, observaciones="") -> bool:
-    """Columnas: Fecha|Hora|Tipo|Categoría|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año"""
+def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="") -> bool:
+    """Columnas: Fecha|Hora|Tipo|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año"""
     try:
         sheet = _con_reintentos(get_sheet)
-        fila = [fecha, hora, tipo, categoria, cuenta, metodo, monto, descripcion,
+        fila = [fecha, hora, tipo, cuenta, metodo, monto, descripcion,
                 observaciones, mes_actual(), datetime.now().year]
         sheet.append_row(fila, value_input_option="RAW")
         return True
@@ -82,21 +81,24 @@ def _filtrar_mes(regs):
 def _por_tipo(regs, tipo):
     return [r for r in regs if str(r.get("Tipo", "")).strip().lower() == tipo.lower()]
 
-def _gastos_por_categoria(gastos):
-    por = {}
-    for r in gastos:
-        c = str(r.get("Categoría", "Otros")) or "Otros"
-        por[c] = por.get(c, 0) + _monto(r)
-    return por
+def obtener_movimientos_mes():
+    return _filtrar_mes(obtener_todos())
 
 def obtener_gastos_mes():
     """Gastos del mes actual (para gráficos)."""
     return _por_tipo(_filtrar_mes(obtener_todos()), "Gasto")
 
+def _gastos_por_cuenta(gastos):
+    por = {}
+    for r in gastos:
+        cu = str(r.get("Cuenta", "")) or "—"
+        por[cu] = por.get(cu, 0) + _monto(r)
+    return por
+
 # ── Resúmenes ───────────────────────────────────────────────────────────────
 
 def obtener_resumen_mes() -> str:
-    """Mini-dashboard del mes: ingresos, gastos, ahorro, saldo, % ahorro, desglose."""
+    """Mini-dashboard del mes: ingresos, gastos, ahorro, saldo, % ahorro, gastos por cuenta."""
     try:
         regs = _filtrar_mes(obtener_todos())
         if not regs:
@@ -113,21 +115,14 @@ def obtener_resumen_mes() -> str:
         L.append(f"Ingresos: S/ {ingresos:.2f}")
         L.append(f"Gastos: S/ {gastos:.2f}")
         L.append(f"Ahorro: S/ {ahorro:.2f}")
-        L.append(f"Saldo (ing−gas): S/ {saldo:.2f}")
+        L.append(f"Saldo (ing-gas): S/ {saldo:.2f}")
         L.append(f"% de ahorro: {pct:.0f}%")
 
         if gastos_l:
-            L.append("\n*Gastos por categoría:*")
-            for c, v in sorted(_gastos_por_categoria(gastos_l).items(), key=lambda x: -x[1]):
-                p = (v / gastos * 100) if gastos > 0 else 0
-                L.append(f"{c}: S/ {v:.2f} ({p:.0f}%)")
-            por_cuenta = {}
-            for r in gastos_l:
-                cu = str(r.get("Cuenta", "")) or "—"
-                por_cuenta[cu] = por_cuenta.get(cu, 0) + _monto(r)
             L.append("\n*Gastos por cuenta:*")
-            for cu, v in sorted(por_cuenta.items(), key=lambda x: -x[1]):
-                L.append(f"{cu}: S/ {v:.2f}")
+            for cu, v in sorted(_gastos_por_cuenta(gastos_l).items(), key=lambda x: -x[1]):
+                p = (v / gastos * 100) if gastos > 0 else 0
+                L.append(f"{cu}: S/ {v:.2f} ({p:.0f}%)")
 
         L.append(f"\n{len(regs)} movimientos")
         return "\n".join(L)
@@ -146,10 +141,9 @@ def _formatear_periodo(movs, titulo) -> str:
     L = [f"*{titulo}*\n"]
     L.append(f"Ingresos: S/ {ingresos:.2f}  ·  Gastos: S/ {gastos:.2f}  ·  Ahorro: S/ {ahorro:.2f}")
     if gastos_l:
-        L.append("\n*Gastos por categoría:*")
-        for c, v in sorted(_gastos_por_categoria(gastos_l).items(), key=lambda x: -x[1]):
-            p = (v / gastos * 100) if gastos > 0 else 0
-            L.append(f"{c}: S/ {v:.2f} ({p:.0f}%)")
+        L.append("\n*Gastos por cuenta:*")
+        for cu, v in sorted(_gastos_por_cuenta(gastos_l).items(), key=lambda x: -x[1]):
+            L.append(f"{cu}: S/ {v:.2f}")
     L.append(f"\n{len(movs)} movimientos")
     return "\n".join(L)
 
@@ -179,33 +173,11 @@ def obtener_resumen_semana() -> str:
         print(f"Error semana: {e}")
         return "No se pudo obtener el resumen."
 
-def obtener_total_categoria(categoria: str) -> str:
-    try:
-        objetivo = mes_actual().strip().lower()
-        movs = [
-            r for r in obtener_todos()
-            if str(r.get("Mes", "")).strip().lower() == objetivo
-            and str(r.get("Categoría", "")).strip().lower() == categoria.lower()
-        ]
-        if not movs:
-            return f"Sin movimientos en *{categoria}* este mes."
-        total = sum(_monto(r) for r in movs)
-        L = [f"*{categoria} — {mes_actual()}*\n"]
-        for r in movs[-12:]:
-            L.append(f"• {r.get('Fecha','')} — S/ {_monto(r):.2f} — {r.get('Cuenta','')} — {r.get('Descripción','')}")
-        if len(movs) > 12:
-            L.append(f"_...y {len(movs)-12} más_")
-        L.append(f"\n*Total: S/ {total:.2f}* ({len(movs)} mov.)")
-        return "\n".join(L)
-    except Exception as e:
-        print(f"Error categoria: {e}")
-        return "No se pudo obtener el detalle."
-
 def obtener_resumen_cuenta(cuenta: str) -> str:
     try:
         movs = [r for r in _filtrar_mes(obtener_todos())
                 if str(r.get("Cuenta", "")).strip().lower() == cuenta.lower()]
-        return _formatear_periodo(movs, f"{cuenta} — {mes_actual()}")
+        return _formatear_periodo(movs, f"{cuenta} - {mes_actual()}")
     except Exception as e:
         print(f"Error cuenta: {e}")
         return "No se pudo obtener el resumen."
@@ -272,7 +244,7 @@ def borrar_fila(fila: int) -> tuple:
         todos = _con_reintentos(lambda: sheet.get_all_values())
         if fila < 2 or fila > len(todos):
             return False, "Ese movimiento ya no existe."
-        info = " | ".join(str(v) for v in todos[fila - 1][:8])
+        info = " | ".join(str(v) for v in todos[fila - 1][:7])
         _con_reintentos(lambda: sheet.delete_rows(fila))
         return True, info
     except Exception as e:
@@ -285,7 +257,7 @@ def borrar_ultimo() -> tuple:
         return False, "No hay movimientos registrados."
     return borrar_fila(fila)
 
-def editar_fila(fila: int, tipo, categoria, cuenta, metodo, monto, descripcion, observaciones="") -> tuple:
+def editar_fila(fila: int, tipo, cuenta, metodo, monto, descripcion, observaciones="") -> tuple:
     """Edita una fila conservando su Fecha y Hora; recalcula Mes y Año según la fecha."""
     try:
         sheet = _con_reintentos(get_sheet)
@@ -299,9 +271,9 @@ def editar_fila(fila: int, tipo, categoria, cuenta, metodo, monto, descripcion, 
             mes, anio = mes_actual(dt), dt.year
         except Exception:
             mes, anio = mes_actual(), datetime.now().year
-        nuevos = [fecha, hora, tipo, categoria, cuenta, metodo, monto, descripcion, observaciones, mes, anio]
+        nuevos = [fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones, mes, anio]
         _con_reintentos(lambda: sheet.update(
-            range_name=f"A{fila}:K{fila}", values=[nuevos], value_input_option="RAW"))
+            range_name=f"A{fila}:J{fila}", values=[nuevos], value_input_option="RAW"))
         return True, "ok"
     except Exception as e:
         print(f"Error editar fila: {e}")
