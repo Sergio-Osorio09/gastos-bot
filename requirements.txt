@@ -3,3 +3,4 @@ gspread==6.0.2
 google-auth==2.27.0
 python-dotenv==1.2.2
 matplotlib==3.9.2
+google-api-python-client==2.149.0

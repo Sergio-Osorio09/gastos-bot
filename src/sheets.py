@@ -50,12 +50,14 @@ def get_sheet():
 
 # ── Escritura ───────────────────────────────────────────────────────────────
 
-def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="") -> bool:
-    """Columnas: Fecha|Hora|Tipo|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año"""
+def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="", dt=None) -> bool:
+    """Columnas: Fecha|Hora|Tipo|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año
+    dt: fecha del movimiento para calcular Mes/Año (por defecto, ahora)."""
     try:
         sheet = _con_reintentos(get_sheet)
+        base = dt or datetime.now()
         fila = [fecha, hora, tipo, cuenta, metodo, monto, descripcion,
-                observaciones, mes_actual(), datetime.now().year]
+                observaciones, mes_actual(base), base.year]
         sheet.append_row(fila, value_input_option="RAW")
         return True
     except Exception as e:
