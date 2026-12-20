@@ -152,8 +152,8 @@ def _monto(r) -> float:
     except (ValueError, TypeError):
         return 0.0
 
-def _filtrar_mes(regs):
-    objetivo = mes_actual().strip().lower()
+def _filtrar_mes(regs, dt=None):
+    objetivo = mes_actual(dt).strip().lower()
     return [r for r in regs if str(r.get("Mes", "")).strip().lower() == objetivo]
 
 def _por_tipo(regs, tipo):
@@ -184,12 +184,13 @@ def _linea_transferencias(movs):
 
 # ── Resúmenes ───────────────────────────────────────────────────────────────
 
-def obtener_resumen_mes() -> str:
-    """Mini-dashboard del mes: ingresos, gastos, ahorro, saldo, % ahorro, gastos por cuenta."""
+def obtener_resumen_mes(dt=None, todos=None) -> str:
+    """Mini-dashboard de un mes (por defecto el actual): ingresos, gastos, ahorro, saldo,
+    % ahorro, gastos por cuenta. 'todos' evita volver a leer el Sheet."""
     try:
-        regs = _filtrar_mes(obtener_todos())
+        regs = _filtrar_mes(todos if todos is not None else obtener_todos(), dt)
         if not regs:
-            return f"No hay movimientos en *{mes_actual()}*."
+            return f"No hay movimientos en *{mes_actual(dt)}*."
 
         gastos_l = _por_tipo(regs, "Gasto")
         ingresos = sum(_monto(r) for r in _por_tipo(regs, "Ingreso"))
@@ -198,7 +199,7 @@ def obtener_resumen_mes() -> str:
         saldo = ingresos - gastos
         pct = (ahorro / ingresos * 100) if ingresos > 0 else 0
 
-        L = [f"*Resumen de {mes_actual()}*\n"]
+        L = [f"*Resumen de {mes_actual(dt)}*\n"]
         L.append(f"Ingresos: S/ {ingresos:.2f}")
         L.append(f"Gastos: S/ {gastos:.2f}")
         L.append(f"Ahorro: S/ {ahorro:.2f}")

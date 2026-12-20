@@ -21,6 +21,7 @@ import presupuestos
 import saldos
 import notif
 import ingresos
+import analisis
 import sheets
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -54,9 +55,13 @@ Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con bo
 
 *Consultas:*
 /hoy — Movimientos de hoy
-/mes — Dashboard del mes (ingresos, gastos, ahorro, saldo, % ahorro)
+/mes — Dashboard del mes + ritmo vs. el mes pasado y proyeccion al cierre
+/mes 11 — Dashboard de otro mes (numero o nombre: /mes noviembre)
 /semana — Últimos 7 días
 /grafico — Gráfico visual del mes
+/tendencia — Grafico de gastos de los ultimos 6 meses
+/top — Comercios donde mas gastaste este mes (/top 11 para otro mes)
+/suscripciones — Cobros que se repiten cada mes y su estado
 
 *Por cuenta:*
 /bcp · /bn · /efectivo — Resumen de la cuenta este mes
@@ -193,10 +198,80 @@ async def hoy(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
     await update.message.reply_text(obtener_resumen_dia(), parse_mode="Markdown")
 
+def _mes_de_args(context):
+    """(año, mes) pedido en los argumentos, el actual si no hay, o None si no se entiende."""
+    hoy = ahora().date()
+    if not context.args:
+        return hoy.year, hoy.month
+    return analisis.parsear_mes(" ".join(context.args), hoy)
+
 async def mes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
+    ym = _mes_de_args(context)
+    if not ym:
+        await update.message.reply_text("No entendi el mes. Ejemplos: /mes 11 · /mes noviembre")
+        return
     await update.message.reply_text("Consultando...")
-    await update.message.reply_text(obtener_resumen_mes(), parse_mode="Markdown")
+    try:
+        todos = sheets.obtener_todos()
+    except Exception as e:
+        logging.error("Error leyendo el Sheet", exc_info=e)
+        await update.message.reply_text("No se pudo obtener el resumen.")
+        return
+    y, m = ym
+    hoy = ahora().date()
+    texto = obtener_resumen_mes(datetime(y, m, 1), todos)
+    try:
+        extra = analisis.ritmo(todos, hoy) if (y, m) == (hoy.year, hoy.month) else analisis.comparar_mes(todos, y, m)
+    except Exception as e:
+        logging.warning("No se pudo calcular el ritmo del mes: %s", e)
+        extra = ""
+    if extra:
+        texto += "\n\n" + extra
+    await update.message.reply_text(texto, parse_mode="Markdown")
+
+async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_autorizado(update): return
+    ym = _mes_de_args(context)
+    if not ym:
+        await update.message.reply_text("No entendi el mes. Ejemplos: /top · /top 11 · /top octubre")
+        return
+    try:
+        texto = analisis.top(sheets.obtener_todos(), *ym)
+    except Exception as e:
+        logging.error("Error en /top", exc_info=e)
+        texto = "No se pudo calcular el top."
+    await update.message.reply_text(texto, parse_mode="Markdown")
+
+async def suscripciones_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_autorizado(update): return
+    try:
+        texto = analisis.texto_suscripciones(sheets.obtener_todos())
+    except Exception as e:
+        logging.error("Error en /suscripciones", exc_info=e)
+        texto = "No se pudieron revisar las suscripciones."
+    await update.message.reply_text(texto, parse_mode="Markdown")
+
+async def tendencia(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_autorizado(update): return
+    await update.message.reply_text("Generando grafico...")
+    try:
+        todos = sheets.obtener_todos()
+        totales = analisis.totales_por_mes(todos)
+        ruta = graficos.generar_tendencia(totales, analisis.proyeccion(todos)[0])
+    except Exception as e:
+        logging.error("Error generando tendencia", exc_info=e)
+        await update.message.reply_text("No se pudo generar el grafico.")
+        return
+    try:
+        resumen = " · ".join(f"{sheets.MESES_ES[m][:3]} S/ {g:.0f}" for _, m, g, _ in totales)
+        with open(ruta, "rb") as img:
+            await update.message.reply_photo(photo=img, caption=f"Gastos: {resumen}")
+    finally:
+        try:
+            os.remove(ruta)
+        except OSError:
+            pass
 
 async def semana(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
@@ -747,10 +822,17 @@ async def recordar_ingresos(context: ContextTypes.DEFAULT_TYPE):
 
 # ── Resumen semanal automático (domingos 8pm) ─────────────────────────────────
 
+def _ritmo_seguro() -> str:
+    try:
+        return "\n\n" + analisis.ritmo(sheets.obtener_todos())
+    except Exception as e:
+        logging.warning("No se pudo calcular el ritmo: %s", e)
+        return ""
+
 async def resumen_automatico(context: ContextTypes.DEFAULT_TYPE):
     await context.bot.send_message(
         chat_id=TU_CHAT_ID,
-        text=f"*Resumen automatico semanal*\n\n{obtener_resumen_semana()}",
+        text=f"*Resumen automatico semanal*\n\n{obtener_resumen_semana()}{_ritmo_seguro()}",
         parse_mode="Markdown")
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -768,6 +850,9 @@ async def post_init(app: Application):
         BotCommand("mes", "Dashboard del mes"),
         BotCommand("semana", "Últimos 7 días"),
         BotCommand("grafico", "Gráfico visual del mes"),
+        BotCommand("tendencia", "Gastos de los ultimos 6 meses"),
+        BotCommand("top", "Comercios donde mas gastaste"),
+        BotCommand("suscripciones", "Cobros mensuales repetidos"),
         BotCommand("bcp", "Resumen BCP este mes"),
         BotCommand("bn", "Resumen Banco de la Nación este mes"),
         BotCommand("efectivo", "Resumen efectivo este mes"),
@@ -790,6 +875,9 @@ def main():
     app.add_handler(CommandHandler("mes", mes))
     app.add_handler(CommandHandler("semana", semana))
     app.add_handler(CommandHandler("grafico", grafico))
+    app.add_handler(CommandHandler("tendencia", tendencia))
+    app.add_handler(CommandHandler("top", top_cmd))
+    app.add_handler(CommandHandler("suscripciones", suscripciones_cmd))
     app.add_handler(CommandHandler("bcp", cuenta_handler))
     app.add_handler(CommandHandler("bn", cuenta_handler))
     app.add_handler(CommandHandler("efectivo", cuenta_handler))

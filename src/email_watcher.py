@@ -34,6 +34,7 @@ load_dotenv()
 import sheets
 import presupuestos
 import notif
+import analisis
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -517,6 +518,20 @@ def _avisar_presupuesto(res):
         except Exception as e:
             logging.warning("No se pudo revisar el presupuesto de %s: %s", cuenta, e)
 
+def _avisar_suscripcion(res):
+    """Si el gasto registrado es de una suscripción y subió de precio, avisa."""
+    gastos = [m for m in res["movs"] if m["tipo"] == "Gasto" and m["monto"] > 0]
+    if not gastos:
+        return
+    try:
+        regs = sheets.obtener_todos()
+        for m in gastos:
+            texto = analisis.alerta_suscripcion(m["descripcion"], m["monto"], regs)
+            if texto:
+                notificar_telegram(texto)
+    except Exception as e:
+        logging.warning("No se pudo revisar suscripciones: %s", e)
+
 def _leer_mensaje(svc, msg_id):
     full = svc.users().messages().get(userId="me", id=msg_id, format="full").execute()
     payload = full["payload"]
@@ -578,6 +593,7 @@ def procesar(svc):
             logging.info("Registrado (%s): %s", res["clave"], describir(res))
             notificar_telegram(f"Registrado automaticamente: {describir(res)}", notif.botones(*refs[0]))
             _avisar_presupuesto(res)
+            _avisar_suscripcion(res)
         else:
             fallidos.append(idate)
             logging.error("No se pudo registrar %s", res["clave"])
