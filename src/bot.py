@@ -13,7 +13,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler, filters, ContextTypes
 )
 from sheets import (
-    registrar_movimiento, obtener_resumen_mes, obtener_resumen_semana, obtener_resumen_dia,
+    registrar_movimiento, registrar_transferencia, obtener_resumen_mes, obtener_resumen_semana, obtener_resumen_dia,
     obtener_resumen_cuenta, obtener_resumen_cuenta_desde, obtener_total_gastado_cuenta_mes,
     obtener_ultimos, fila_ultimo, borrar_fila, borrar_ultimo, editar_fila, mes_actual,
 )
@@ -24,14 +24,19 @@ TU_CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0"))
 
 # ── Catálogos ─────────────────────────────────────────────────────────────────
 
-TIPOS = ["Gasto", "Ingreso", "Ahorro"]
+TRANSFERENCIA = "Transferencia"
+TIPOS = ["Gasto", "Ingreso", "Ahorro", TRANSFERENCIA]
 
 # Cuenta: clave (la del comando/texto) -> nombre mostrado/guardado
-CUENTAS = {"bcp": "BCP", "efectivo": "Efectivo"}
+CUENTAS = {"bcp": "BCP", "bn": "BN", "efectivo": "Efectivo"}
 CUENTA_KEY = {v.lower(): k for k, v in CUENTAS.items()}
-METODO_POR_CUENTA = {"BCP": "Tarjeta débito", "Efectivo": "Efectivo"}
+# Palabras que también se reconocen como cuenta al escribir un movimiento
+ALIAS_CUENTA = {"nacion": "BN", "nación": "BN"}
+METODO_POR_CUENTA = {"BCP": "Tarjeta débito", "BN": "Tarjeta débito", "Efectivo": "Efectivo"}
+# Palabras de enlace que se ignoran en una transferencia ("60 bn a bcp")
+CONECTORES = {"a", "al", "hacia", "->", "de", "desde", "para"}
 
-PRESUPUESTOS = {"bcp": 150.0, "efectivo": None}
+PRESUPUESTOS = {"bcp": 150.0, "bn": None, "efectivo": None}
 
 PRESUPUESTOS_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "presupuestos.json"
@@ -61,9 +66,10 @@ AYUDA = """
 Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con botones:
 • `30 pollo a la brasa` → eliges tipo y cuenta tocando
 • `20 bcp taxi` → si pones la cuenta, se salta ese paso
+• `60 bn a bcp` → transferencia entre tus cuentas (no cuenta como gasto)
 
-*Tipos:* Gasto · Ingreso · Ahorro
-*Cuentas:* bcp · efectivo
+*Tipos:* Gasto · Ingreso · Ahorro · Transferencia
+*Cuentas:* bcp · bn (Banco de la Nación) · efectivo
 
 *Consultas:*
 /hoy — Movimientos de hoy
@@ -72,7 +78,7 @@ Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con bo
 /grafico — Gráfico visual del mes
 
 *Por cuenta:*
-/bcp · /efectivo — Resumen de la cuenta este mes
+/bcp · /bn · /efectivo — Resumen de la cuenta este mes
 /bcp DD/MM — Desde esa fecha
 
 *Presupuesto (sobre gastos):*
@@ -98,36 +104,46 @@ def analizar_mensaje(texto: str):
     resto = (texto[:match.start()] + texto[match.end():]).strip()
     palabras = resto.split()
 
-    cuenta = None
+    cuentas = []
     sin_cuenta = []
     for p in palabras:
-        if cuenta is None and p in CUENTAS:
-            cuenta = CUENTAS[p]
+        nombre = CUENTAS.get(p) or ALIAS_CUENTA.get(p)
+        if nombre and len(cuentas) < 2 and nombre not in cuentas:
+            cuentas.append(nombre)
         else:
             sin_cuenta.append(p)
 
-    descripcion = " ".join(sin_cuenta).strip()
-    return {"monto": monto, "cuenta": cuenta, "descripcion": descripcion,
-            "tipo": None, "edit_row": None}
+    info = {"monto": monto, "cuenta": None, "tipo": None, "edit_row": None,
+            "origen": None, "destino": None}
+    if len(cuentas) == 2:
+        # Dos cuentas distintas = transferencia: la primera es el origen
+        info.update(tipo=TRANSFERENCIA, origen=cuentas[0], destino=cuentas[1])
+        sin_cuenta = [p for p in sin_cuenta if p not in CONECTORES]
+    elif cuentas:
+        info["cuenta"] = cuentas[0]
+    info["descripcion"] = " ".join(sin_cuenta).strip()
+    return info
 
 # ── Teclados ──────────────────────────────────────────────────────────────────
 
 BOTON_CANCELAR = InlineKeyboardButton("Cancelar", callback_data="cancel")
 
-def teclado_tipos() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def teclado_tipos(con_transferencia=True) -> InlineKeyboardMarkup:
+    filas = [
         [InlineKeyboardButton("Gasto", callback_data="tipo:Gasto"),
          InlineKeyboardButton("Ingreso", callback_data="tipo:Ingreso"),
          InlineKeyboardButton("Ahorro", callback_data="tipo:Ahorro")],
-        [BOTON_CANCELAR],
-    ])
+    ]
+    if con_transferencia:
+        filas.append([InlineKeyboardButton("Transferencia entre mis cuentas",
+                                           callback_data=f"tipo:{TRANSFERENCIA}")])
+    filas.append([BOTON_CANCELAR])
+    return InlineKeyboardMarkup(filas)
 
-def teclado_cuentas() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("BCP", callback_data="cuenta:bcp"),
-         InlineKeyboardButton("Efectivo", callback_data="cuenta:efectivo")],
-        [BOTON_CANCELAR],
-    ])
+def teclado_cuentas(prefijo="cuenta", excluir=None) -> InlineKeyboardMarkup:
+    botones = [InlineKeyboardButton(nombre, callback_data=f"{prefijo}:{key}")
+               for key, nombre in CUENTAS.items() if nombre != excluir]
+    return InlineKeyboardMarkup([botones, [BOTON_CANCELAR]])
 
 def teclado_confirmar() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
@@ -319,6 +335,10 @@ async def registrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     edit_row = context.user_data.get("editando_fila")
     context.user_data.pop("editando_fila", None)
+    if edit_row and info["tipo"] == TRANSFERENCIA:
+        await update.message.reply_text(
+            "Las transferencias no se editan: borra el registro y vuelve a enviarla.")
+        return
     info["edit_row"] = edit_row
     context.user_data["pending"] = info
     await pedir_o_finalizar(context, update.message, None)
@@ -333,7 +353,27 @@ async def pedir_o_finalizar(context, message, query):
     if p["tipo"] is None:
         desc = p["descripcion"] or "-"
         await enviar(f"S/ {p['monto']:.2f}  ·  {desc}\n\nQue *tipo* de movimiento?",
-                     reply_markup=teclado_tipos(), parse_mode="Markdown")
+                     reply_markup=teclado_tipos(con_transferencia=not p.get("edit_row")),
+                     parse_mode="Markdown")
+        return
+
+    if p["tipo"] == TRANSFERENCIA:
+        if p.get("origen") is None and p.get("cuenta"):
+            p["origen"] = p["cuenta"]  # "60 bn" + Transferencia -> BN es el origen
+        if p.get("origen") is None:
+            await enviar(f"Transferencia · S/ {p['monto']:.2f}\n\n*Desde* que cuenta sale?",
+                         reply_markup=teclado_cuentas("origen"), parse_mode="Markdown")
+            return
+        if p.get("destino") is None:
+            await enviar(f"Transferencia · S/ {p['monto']:.2f} desde {p['origen']}\n\n*Hacia* que cuenta?",
+                         reply_markup=teclado_cuentas("destino", excluir=p["origen"]), parse_mode="Markdown")
+            return
+        texto = (
+            f"*Confirmas registrar esta transferencia?*\n\n"
+            f"{p['origen']} -> {p['destino']}\nMonto: S/ {p['monto']:.2f}\n"
+            f"Descripcion: {p['descripcion'] or '-'}\n\n"
+            f"_Se guarda en 2 filas y no cuenta como gasto ni ingreso._")
+        await enviar(texto, reply_markup=teclado_confirmar(), parse_mode="Markdown")
         return
 
     if p["cuenta"] is None:
@@ -359,8 +399,25 @@ async def finalizar_registro(context, message, query):
     metodo = METODO_POR_CUENTA.get(cuenta, "")
     edit_row = p.get("edit_row")
 
+    if tipo == TRANSFERENCIA and not edit_row:
+        fecha = datetime.now().strftime("%d/%m/%Y")
+        hora = datetime.now().strftime("%H:%M")
+        ok = registrar_transferencia(fecha, hora, p["origen"], p["destino"], monto, p["descripcion"])
+        texto = (f"Transferencia registrada\n{p['origen']} -> {p['destino']}\n"
+                 f"Monto: S/ {monto:.2f}" if ok
+                 else "Error al guardar. Revisa la conexion con Google Sheets.")
+        markup = teclado_acciones() if ok else None
+        if query:
+            await query.edit_message_text(texto, reply_markup=markup)
+        else:
+            await message.reply_text(texto, reply_markup=markup)
+        return
+
+    error = "Error al guardar. Revisa la conexion con Google Sheets."
     if edit_row:
-        ok, _ = editar_fila(edit_row, tipo, cuenta, metodo, monto, descripcion)
+        ok, info_edit = editar_fila(edit_row, tipo, cuenta, metodo, monto, descripcion)
+        if not ok and info_edit:
+            error = f"No se pudo editar: {info_edit}"
         verbo = "editado"
     else:
         fecha = datetime.now().strftime("%d/%m/%Y")
@@ -374,7 +431,7 @@ async def finalizar_registro(context, message, query):
                  f"Monto: S/ {monto:.2f}\nDescripcion: {descripcion}")
         markup = None if edit_row else teclado_acciones()
     else:
-        texto = "Error al guardar. Revisa la conexion con Google Sheets."
+        texto = error
         markup = None
 
     if query:
@@ -446,6 +503,10 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
         p["tipo"] = data.split(":", 1)[1]
     elif data.startswith("cuenta:"):
         p["cuenta"] = CUENTAS.get(data.split(":", 1)[1])
+    elif data.startswith("origen:"):
+        p["origen"] = CUENTAS.get(data.split(":", 1)[1])
+    elif data.startswith("destino:"):
+        p["destino"] = CUENTAS.get(data.split(":", 1)[1])
 
     await pedir_o_finalizar(context, query.message, query)
 
@@ -473,6 +534,7 @@ async def post_init(app: Application):
         BotCommand("semana", "Últimos 7 días"),
         BotCommand("grafico", "Gráfico visual del mes"),
         BotCommand("bcp", "Resumen BCP este mes"),
+        BotCommand("bn", "Resumen Banco de la Nación este mes"),
         BotCommand("efectivo", "Resumen efectivo este mes"),
         BotCommand("presupuesto", "Ver / fijar presupuesto"),
         BotCommand("ultimos", "Últimos movimientos (editar/borrar)"),
@@ -492,6 +554,7 @@ def main():
     app.add_handler(CommandHandler("semana", semana))
     app.add_handler(CommandHandler("grafico", grafico))
     app.add_handler(CommandHandler("bcp", cuenta_handler))
+    app.add_handler(CommandHandler("bn", cuenta_handler))
     app.add_handler(CommandHandler("efectivo", cuenta_handler))
     app.add_handler(CommandHandler("presupuesto", presupuesto))
     app.add_handler(CommandHandler("ultimos", ultimos))

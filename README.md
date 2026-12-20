@@ -8,12 +8,12 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 
 ## Características
 
-- **Registro en lenguaje natural** — envías `30 pollo a la brasa` y el bot te guía con botones para completar Tipo, Categoría, Cuenta y Confirmación.
-- **Auto-detección** de categoría por palabras clave (ej. *taxi* -> Transporte, *netflix* -> Entretenimiento).
-- **Tres tipos de movimiento:** Gasto, Ingreso, Ahorro.
-- **Cuentas:** BCP (débito), Interbank (crédito) y Efectivo, con método de pago asignado automáticamente.
-- **Dashboard del mes** (`/mes`): ingresos, gastos, ahorro, saldo, % de ahorro y desglose por categoría y por cuenta.
-- **Gráficos** (`/grafico`): torta por categoría y barras por día (matplotlib).
+- **Registro en lenguaje natural** — envías `30 pollo a la brasa` y el bot te guía con botones para completar Tipo, Cuenta y Confirmación.
+- **Tipos de movimiento:** Gasto, Ingreso, Ahorro y **Transferencia** entre cuentas propias (`60 bn a bcp`). Una transferencia se guarda en 2 filas (salida negativa en el origen, entrada positiva en el destino, con la misma `Ref` en Observaciones) y no cuenta como gasto ni ingreso.
+- **Cuentas:** BCP (débito / Yape), BN — Banco de la Nación (débito, donde llega el sueldo) y Efectivo.
+- **Auto-registro por correo** (`src/email_watcher.py`, servicio aparte): consumos BCP, yapeos (`notificaciones@yape.pe`), compras con tarjeta BN y transferencias desde la App BN. Una transferencia BN a tu propio Yape se registra como Transferencia BN -> BCP (requiere `MI_CELULAR` / `TITULAR_NOMBRE` en `.env`). Importar correos pasados: `python src/email_watcher.py --desde 2026-12-01` (simulación) y luego con `--aplicar`.
+- **Dashboard del mes** (`/mes`): ingresos, gastos, ahorro, saldo, % de ahorro y desglose por cuenta.
+- **Gráficos** (`/grafico`): barras Ingresos/Gastos/Ahorro y gastos por día (matplotlib).
 - **Presupuestos por cuenta** con alertas automáticas al 80 % y 100 % del límite.
 - **Editar / borrar** cualquiera de los últimos movimientos con botones (`/ultimos`).
 - **Resumen semanal automático** cada domingo (vía `job-queue`).
@@ -74,10 +74,10 @@ GOOGLE_CREDENTIALS_JSON={"type":"service_account", ... }
 
 ### La hoja de Google Sheets
 
-El bot escribe en una pestaña llamada **`Movimientos`** con estos 11 encabezados (columnas A–K):
+El bot escribe en una pestaña llamada **`Movimientos`** con estos 10 encabezados (columnas A–J):
 
 ```
-Fecha | Hora | Tipo | Categoría | Cuenta | Método de pago | Monto | Descripción | Observaciones | Mes | Año
+Fecha | Hora | Tipo | Cuenta | Método de pago | Monto | Descripción | Observaciones | Mes | Año
 ```
 
 > Para crear el bot, la hoja y la service account desde cero, sigue [`GUIA.md`](GUIA.md).
@@ -139,8 +139,9 @@ sudo systemctl stop gastos-bot       # Detener
 ## Comandos
 
 **Registrar un movimiento:** envía el monto y una descripción; el bot pregunta lo que falte con botones.
-- `30 pollo a la brasa` -> eliges tipo/categoría/cuenta tocando.
+- `30 pollo a la brasa` -> eliges tipo/cuenta tocando.
 - `15.50 bcp almuerzo` -> si incluyes la cuenta, se salta ese paso.
+- `60 bn a bcp` -> transferencia entre tus cuentas (también con el botón *Transferencia*).
 
 | Comando | Descripción |
 |---------|-------------|
@@ -148,11 +149,10 @@ sudo systemctl stop gastos-bot       # Detener
 | `/mes` | Dashboard del mes (ingresos, gastos, ahorro, saldo, % ahorro) |
 | `/semana` | Últimos 7 días |
 | `/grafico` | Gráfico visual del mes |
-| `/categoria` | Detalle por categoría (con botones) |
-| `/bcp` · `/interbank` · `/efectivo` | Resumen de la cuenta este mes (`/bcp DD/MM` desde una fecha) |
+| `/bcp` · `/bn` · `/efectivo` | Resumen de la cuenta este mes (`/bcp DD/MM` desde una fecha) |
 | `/presupuesto` | Ver estado · `/presupuesto bcp 200` fijar · `/presupuesto efectivo off` quitar |
 | `/ultimos` | Últimos 5 movimientos con botones de editar / borrar |
-| `/editar` · `/borrar` | Editar / borrar el último movimiento |
+| `/editar` · `/borrar` | Editar / borrar el último movimiento (borrar una transferencia elimina sus 2 filas; las transferencias no se editan) |
 | `/ayuda` | Ver la ayuda |
 
 > Manual de uso detallado en [`MANUAL.md`](MANUAL.md).

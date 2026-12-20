@@ -1,10 +1,27 @@
-"""Servicio que lee Gmail (solo lectura), detecta consumos de BCP/Yape y los
-registra automáticamente en el Sheet. Corre aparte del bot de Telegram."""
+"""Servicio que lee Gmail (solo lectura), detecta movimientos de BCP, Yape y
+Banco de la Nación y los registra automáticamente en el Sheet. Corre aparte del
+bot de Telegram.
+
+Fuentes soportadas:
+  - notificacionesbcp.com.pe  -> consumos con tarjeta débito BCP / Yape (Gasto BCP)
+  - notificaciones@yape.pe    -> "Acabas de yapear" (Gasto BCP, método Yape)
+  - bn.com.pe (notificaciones) -> compra con tarjeta BN (Gasto BN) / retiro (BN -> Efectivo)
+  - bn.com.pe (App móvil)      -> transferencia: a tu propio Yape/BCP = Transferencia BN -> BCP;
+                                  a otra persona = Gasto BN
+
+Uso:
+  python src/email_watcher.py                     # servicio (revisa cada EMAIL_INTERVALO s)
+  python src/email_watcher.py --desde 2026-12-01  # simula la importación de correos pasados
+  python src/email_watcher.py --desde 2026-12-01 --aplicar   # y los registra
+"""
 import os
 import re
+import sys
 import json
 import time
 import base64
+import argparse
+import unicodedata
 import html as htmllib
 import logging
 import urllib.request
@@ -13,9 +30,6 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 load_dotenv()
-
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
 
 import sheets
 
@@ -27,13 +41,23 @@ GMAIL_CLIENT_ID = os.environ.get("GMAIL_CLIENT_ID")
 GMAIL_CLIENT_SECRET = os.environ.get("GMAIL_CLIENT_SECRET")
 GMAIL_REFRESH_TOKEN = os.environ.get("GMAIL_REFRESH_TOKEN")
 
+# Para reconocer transferencias a ti mismo (BN -> tu Yape). Solo en .env, nunca en el repo.
+MIS_CELULARES = {c.strip()[-9:] for c in os.environ.get("MI_CELULAR", "").split(",") if c.strip()}
+TITULAR = os.environ.get("TITULAR_NOMBRE", "")
+
 INTERVALO = int(os.environ.get("EMAIL_INTERVALO", "180"))  # segundos entre revisiones
-REMITENTE = "notificacionesbcp.com.pe"
+REMITENTES = ["notificacionesbcp.com.pe", "notificaciones@yape.pe", "bn.com.pe"]
+QUERY_FROM = "(" + " OR ".join(f"from:{r}" for r in REMITENTES) + ")"
 STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "estado_correos.json")
 
 MES_NUM = {v.lower(): k for k, v in sheets.MESES_ES.items()}
+MES_NUM["setiembre"] = 9  # forma usada en Perú
+
+# ── Gmail ─────────────────────────────────────────────────────────────────────
 
 def gmail_service():
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
     creds = Credentials(
         None,
         refresh_token=GMAIL_REFRESH_TOKEN,
@@ -44,77 +68,252 @@ def gmail_service():
     )
     return build("gmail", "v1", credentials=creds, cache_discovery=False)
 
+def _charset(parte):
+    for h in parte.get("headers", []) or []:
+        if h.get("name", "").lower() == "content-type":
+            m = re.search(r'charset="?([\w.-]+)', h.get("value", ""), re.I)
+            if m:
+                return m.group(1)
+    return "utf-8"
+
+def _decodificar(parte):
+    """Decodifica el body de una parte. La API de Gmail suele entregarlo ya en UTF-8
+    aunque el correo declare otro charset (Yape declara iso-8859-1), así que se prueba
+    UTF-8 estricto primero y solo si falla se usa el charset declarado."""
+    data = parte.get("body", {}).get("data")
+    if not data:
+        return ""
+    raw = base64.urlsafe_b64decode(data)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode(_charset(parte))
+    except (LookupError, UnicodeDecodeError):
+        return raw.decode("utf-8", "replace")
+
 def _extraer_html(payload):
     """Busca recursivamente la parte text/html y devuelve su HTML decodificado."""
     if payload.get("mimeType") == "text/html":
-        data = payload.get("body", {}).get("data")
-        if data:
-            return base64.urlsafe_b64decode(data).decode("utf-8", "replace")
+        html = _decodificar(payload)
+        if html:
+            return html
     for parte in payload.get("parts", []) or []:
         html = _extraer_html(parte)
         if html:
             return html
-    # fallback: cualquier body con data
-    data = payload.get("body", {}).get("data")
-    if data:
-        return base64.urlsafe_b64decode(data).decode("utf-8", "replace")
+    return _decodificar(payload)  # fallback: cualquier body con data
+
+def _header(payload, nombre):
+    for h in payload.get("headers", []) or []:
+        if h.get("name", "").lower() == nombre.lower():
+            return h.get("value", "")
     return ""
+
+# ── Utilidades de parseo ──────────────────────────────────────────────────────
 
 def _texto_plano(html_str):
     txt = re.sub(r"<[^>]+>", " ", html_str)
     txt = htmllib.unescape(txt)
     return re.sub(r"\s+", " ", txt).strip()
 
-def parsear(html_str):
-    """Devuelve dict {monto, empresa, metodo, dt, op} de un correo de consumo BCP/Yape, o None."""
+def _norm(s):
+    """'Tipo de Operación:' -> 'tipo de operacion'"""
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9/ ]", "", s.lower())).strip()
+
+def _tabla(html_str):
+    """Tablas de 2 columnas (etiqueta | valor) -> dict con etiquetas normalizadas."""
+    campos = {}
+    for fila in re.findall(r"<tr[^>]*>(.*?)</tr>", html_str, re.S | re.I):
+        celdas = [_texto_plano(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", fila, re.S | re.I)]
+        if len(celdas) == 2 and celdas[0]:
+            campos.setdefault(_norm(celdas[0]), celdas[1])
+    return campos
+
+def _num(s):
+    m = re.search(r"\d[\d,]*(?:\.\d+)?", str(s or ""))
+    return float(m.group(0).replace(",", "")) if m else None
+
+def _fecha_texto(txt):
+    """'06 de julio de 2026 - 01:57 PM' o '19 diciembre 2026 - 09:30 p. m.' -> datetime."""
+    m = re.search(r"(\d{1,2})\s+(?:de\s+)?([a-záéíóú]+)\s+(?:de\s+)?(\d{4})\s*-\s*"
+                  r"(\d{1,2}):(\d{2})\s*([ap])\.?\s*m\.?", txt, re.I)
+    if not m:
+        return None
+    dia, mes_txt, anio, hh, mm, ampm = m.groups()
+    mes = MES_NUM.get(mes_txt.lower())
+    if not mes:
+        return None
+    hh = int(hh) % 12 + (12 if ampm.lower() == "p" else 0)
+    try:
+        return datetime(int(anio), mes, int(dia), hh, int(mm))
+    except ValueError:
+        return None
+
+def _fecha_dmy(fecha, hora=""):
+    """'17/12/2026' + '16:36' (o '17/12/2026 16:36:55') -> datetime."""
+    m = re.search(r"(\d{1,2})/(\d{1,2})/(\d{4})(?:\s+(\d{1,2}):(\d{2}))?", f"{fecha} {hora}".strip())
+    if not m:
+        return None
+    d, mo, y, hh, mm = m.groups()
+    if hh is None:
+        mh = re.search(r"(\d{1,2}):(\d{2})", hora or "")
+        hh, mm = (mh.groups() if mh else (0, 0))
+    try:
+        return datetime(int(y), int(mo), int(d), int(hh), int(mm))
+    except ValueError:
+        return None
+
+def _es_propio(celular="", nombre=""):
+    """True si el destino de una transferencia es tu propio Yape/cuenta."""
+    cel = re.sub(r"\D", "", celular or "")
+    if cel and cel[-9:] in MIS_CELULARES:
+        return True
+    a, b = _norm(nombre or ""), _norm(TITULAR)
+    # El BN trunca el nombre ("... OSORIO MONTEN"), así que basta con que uno sea prefijo del otro
+    return bool(a and b and len(a) >= 10 and (b.startswith(a) or a.startswith(b)))
+
+def _gasto(cuenta, metodo, monto, descripcion):
+    return {"tipo": "Gasto", "cuenta": cuenta, "metodo": metodo, "monto": monto, "descripcion": descripcion}
+
+def _transferencia(origen, destino, monto, metodo, descripcion=""):
+    return {"tipo": "Transferencia", "origen": origen, "destino": destino,
+            "metodo": metodo, "monto": monto, "descripcion": descripcion}
+
+def _resultado(clave, op, dt, movs=None, aviso=None, extra_obs=""):
+    """Formato común que devuelven los parsers."""
+    return {"clave": clave, "op": op, "dt": dt or datetime.now(), "movs": movs or [],
+            "aviso": aviso, "extra_obs": extra_obs}
+
+# ── Parsers por fuente ────────────────────────────────────────────────────────
+
+def parsear_bcp(html_str):
+    """Consumo BCP (tarjeta débito o Yape) desde notificacionesbcp.com.pe."""
     txt = _texto_plano(html_str)
     low = txt.lower()
     if "total del consumo" not in low and "realizaste un consumo" not in low:
         return None
 
-    # Monto + medio + empresa desde el saludo
     monto = None
     empresa = ""
     metodo = "Tarjeta débito"
     m = re.search(r"consumo de\s*S/\s*([\d.,]+)\s*con tu\s*(.+?)\s*en\s*(.+?)\.", txt, re.I)
     if m:
-        monto = float(m.group(1).replace(",", ""))
-        medio = m.group(2)
+        monto = _num(m.group(1))
         empresa = m.group(3).strip()
-        metodo = "Yape" if "yape" in medio.lower() else "Tarjeta débito"
+        metodo = "Yape" if "yape" in m.group(2).lower() else "Tarjeta débito"
     if monto is None:
         m2 = re.search(r"[Tt]otal del consumo\s*S/\s*([\d.,]+)", txt)
         if not m2:
             return None
-        monto = float(m2.group(1).replace(",", ""))
+        monto = _num(m2.group(1))
     if not empresa:
         m3 = re.search(r"Empresa\s+(.+?)\s+N[uú]mero de operaci", txt, re.I)
         empresa = m3.group(1).strip() if m3 else "Consumo BCP"
     if "yape" in low:
         metodo = "Yape"
 
-    # N° de operación (para anti-duplicados)
     m_op = re.search(r"N[uú]mero de operaci[oó]n\s*(\d+)", txt, re.I)
     op = m_op.group(1) if m_op else None
+    # Clave sin prefijo: compatible con el estado_correos.json existente
+    return _resultado(op, op, _fecha_texto(txt), [_gasto("BCP", metodo, monto, empresa)])
 
-    # Fecha y hora: "06 de julio de 2026 - 01:57 PM"
-    dt = None
-    m_fh = re.search(r"(\d{1,2}) de (\w+) de (\d{4})\s*-\s*(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]\.?", txt)
-    if m_fh:
-        dia, mes_txt, anio, hh, mm, ampm = m_fh.groups()
-        mes = MES_NUM.get(mes_txt.lower())
-        if mes:
-            hh = int(hh) % 12
-            if ampm.lower() == "p":
-                hh += 12
-            try:
-                dt = datetime(int(anio), mes, int(dia), hh, int(mm))
-            except ValueError:
-                dt = None
-    if dt is None:
-        dt = datetime.now()
+def parsear_yape(html_str):
+    """'¡Acabas de yapear exitosamente!' desde notificaciones@yape.pe -> Gasto BCP (Yape)."""
+    txt = _texto_plano(html_str)
+    if "acabas de yapear" not in txt.lower():
+        return None
+    m = re.search(r"Monto de yapeo\**\s*S/\s*([\d.,]+)", txt, re.I)
+    if not m:
+        return None
+    monto = _num(m.group(1))
+    m_b = re.search(r"Nombre del Beneficiario\s+(.+?)\s+N\S{0,2}\s*de operaci", txt, re.I)
+    benef = m_b.group(1).strip().title() if m_b else ""
+    m_op = re.search(r"de operaci[oó]n\s*(\d+)", txt, re.I)
+    op = m_op.group(1) if m_op else None
+    desc = f"Yape a {benef}" if benef else "Yapeo"
+    return _resultado(f"yape:{op}" if op else None, op, _fecha_texto(txt),
+                      [_gasto("BCP", "Yape", monto, desc)])
 
-    return {"monto": monto, "empresa": empresa, "metodo": metodo, "dt": dt, "op": op}
+def _destino_propio(banco):
+    b = _norm(banco)
+    if "yape" in b or "bcp" in b or "credito" in b:
+        return "BCP"
+    return None
+
+def parsear_bn(html_str):
+    """Correos del Banco de la Nación: compra con tarjeta (POS) o constancia de la App."""
+    c = _tabla(html_str)
+    tipo_op = c.get("tipo de operacion", "")
+    if not tipo_op:
+        return None
+    t = _norm(tipo_op)
+
+    # ── Constancia de operación de la App móvil ──
+    if "importe transferido" in c or "importe total cargado en cuenta origen" in c:
+        op = re.sub(r"\D", "", c.get("numero de operacion", "")) or None
+        dt = _fecha_dmy(c.get("fecha y hora de operacion", ""))
+        clave = f"bn:{op}" if op else None
+        transferido = _num(c.get("importe transferido"))
+        total = _num(c.get("importe total cargado en cuenta origen")) or transferido
+        if transferido is None:
+            return _resultado(clave, op, dt, aviso=f"Correo BN App sin importe ({tipo_op}).")
+        if "transferencia" not in t:
+            return _resultado(clave, op, dt, aviso=f"Operación BN App no reconocida: {tipo_op}, S/ {total:.2f}.")
+
+        banco = c.get("banco destino", "")
+        nombre = c.get("nombre del beneficiario", "")
+        metodo = "Yape" if "yape" in _norm(banco) else "Transferencia"
+        movs = []
+        if _es_propio(c.get("celular destino", ""), nombre):
+            destino = _destino_propio(banco)
+            if not destino:
+                return _resultado(clave, op, dt, aviso=(
+                    f"Transferencia BN a una cuenta tuya en {banco or 'banco desconocido'} "
+                    f"(S/ {transferido:.2f}): no sé a qué cuenta asignarla, regístrala a mano."))
+            movs.append(_transferencia("BN", destino, transferido, metodo))
+        else:
+            quien = nombre.title() or c.get("celular destino", "") or "tercero"
+            movs.append(_gasto("BN", metodo, transferido, f"Transferencia a {quien}"))
+        if total and total - transferido > 0.009:
+            movs.append(_gasto("BN", "Comisión", round(total - transferido, 2), "Comisión/ITF transferencia"))
+        return _resultado(clave, op, dt, movs)
+
+    # ── Notificación de operación con tarjeta (POS, retiro, etc.) ──
+    if "importe" not in c:
+        return None
+    monto = _num(c.get("importe"))
+    dt = _fecha_dmy(c.get("fecha de operacion", ""), c.get("hora de operacion", ""))
+    lugar = c.get("establecimiento/direccion", "").strip()
+    tarjeta = re.sub(r"\D", "", c.get("n tarjeta", ""))
+    extra = f"Tarj. ****{tarjeta[-4:]}" if tarjeta else ""  # nunca guardar el número completo
+    # Este correo no trae N° de operación: la clave será el ID del mensaje de Gmail
+    if monto is None:
+        return _resultado(None, None, dt, aviso=f"Correo BN sin importe ({tipo_op}).")
+    moneda = _norm(c.get("moneda", "soles"))
+    if "sol" not in moneda:
+        return _resultado(None, None, dt, aviso=(
+            f"Operación BN en {c.get('moneda')}: {monto:.2f} en {lugar or tipo_op}. Regístrala a mano en soles."))
+    if "compra" in t:
+        return _resultado(None, None, dt, [_gasto("BN", "Tarjeta débito", monto, lugar or "Compra BN")], extra_obs=extra)
+    if "retiro" in t:
+        return _resultado(None, None, dt, [_transferencia("BN", "Efectivo", monto, "Retiro", lugar and f"Retiro {lugar}")],
+                          extra_obs=extra)
+    return _resultado(None, None, dt, aviso=f"Operación BN no reconocida: {tipo_op}, S/ {monto:.2f} ({lugar}).")
+
+def parsear_correo(remitente, html_str):
+    r = (remitente or "").lower()
+    if "yape.pe" in r:
+        return parsear_yape(html_str)
+    if "bn.com.pe" in r:
+        return parsear_bn(html_str)
+    if "notificacionesbcp" in r:
+        return parsear_bcp(html_str)
+    return None
+
+# ── Estado / Telegram ─────────────────────────────────────────────────────────
 
 def _cargar_estado():
     try:
@@ -137,13 +336,80 @@ def notificar_telegram(texto):
     except Exception as e:
         logging.warning("No se pudo notificar por Telegram: %s", e)
 
-def _registrar(d):
-    dt = d["dt"]
-    fecha = dt.strftime("%d/%m/%Y")
-    hora = dt.strftime("%H:%M")
-    obs = f"Auto-email · Op {d['op']}" if d.get("op") else "Auto-email"
-    return sheets.registrar_movimiento(
-        fecha, hora, "Gasto", "BCP", d["metodo"], d["monto"], d["empresa"], obs, dt=dt)
+# ── Registro ──────────────────────────────────────────────────────────────────
+
+def _observaciones(res):
+    partes = ["Auto-email"]
+    if res.get("op"):
+        partes.append(f"Op {res['op']}")
+    if res.get("extra_obs"):
+        partes.append(res["extra_obs"])
+    return " · ".join(partes)
+
+def describir(res):
+    """Texto corto de lo que se registró (para logs y Telegram)."""
+    if res.get("aviso"):
+        return res["aviso"]
+    lineas = []
+    for m in res["movs"]:
+        if m["tipo"] == "Transferencia":
+            lineas.append(f"Transferencia S/ {m['monto']:.2f}: {m['origen']} -> {m['destino']} ({m['metodo']})")
+        else:
+            lineas.append(f"Gasto S/ {m['monto']:.2f}: {m['descripcion']} ({m['cuenta']}, {m['metodo']})")
+    return "; ".join(lineas)
+
+def _ya_en_sheet(res, registros):
+    """Anti-duplicados contra el propio Sheet (por si se pierde estado_correos.json)."""
+    if res.get("op"):
+        patron = re.compile(rf"\bOp {re.escape(res['op'])}\b")
+        return any(patron.search(str(r.get("Observaciones", ""))) for r in registros)
+    fecha = res["dt"].strftime("%d/%m/%Y")
+    for m in res["movs"]:
+        cuenta = m.get("cuenta") or m.get("origen")
+        desc = m.get("descripcion") if m["tipo"] == "Gasto" else None
+        for r in registros:
+            if (str(r.get("Fecha", "")) == fecha and str(r.get("Cuenta", "")) == cuenta
+                    and str(r.get("Tipo", "")) == m["tipo"]
+                    and abs(abs(sheets._monto(r)) - m["monto"]) < 0.005
+                    and (desc is None or str(r.get("Descripción", "")) == desc)):
+                return True
+    return False
+
+def _registrar(res) -> bool:
+    """Registra todos los movimientos del resultado. True si se registró al menos uno."""
+    dt = res["dt"]
+    fecha, hora = dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M")
+    obs = _observaciones(res)
+    ok_alguno, fallo = False, False
+    for m in res["movs"]:
+        if m["tipo"] == "Transferencia":
+            ok = sheets.registrar_transferencia(fecha, hora, m["origen"], m["destino"], m["monto"],
+                                                m.get("descripcion") or "", m["metodo"], obs, dt=dt)
+        else:
+            ok = sheets.registrar_movimiento(fecha, hora, "Gasto", m["cuenta"], m["metodo"],
+                                             m["monto"], m["descripcion"], obs, dt=dt)
+        ok_alguno |= ok
+        fallo |= not ok
+    if ok_alguno and fallo:
+        notificar_telegram(f"Registro parcial, revisa el Sheet: {describir(res)}")
+    return ok_alguno
+
+def _leer_mensaje(svc, msg_id):
+    full = svc.users().messages().get(userId="me", id=msg_id, format="full").execute()
+    payload = full["payload"]
+    res = parsear_correo(_header(payload, "From"), _extraer_html(payload))
+    if res and not res.get("clave"):
+        res["clave"] = f"gm:{msg_id}"
+    return int(full.get("internalDate", 0)), res
+
+def _listar(svc, q, limite=None):
+    ids, token = [], None
+    while True:
+        r = svc.users().messages().list(userId="me", q=q, maxResults=100, pageToken=token).execute()
+        ids += [m["id"] for m in r.get("messages", []) or []]
+        token = r.get("nextPageToken")
+        if not token or (limite and len(ids) >= limite):
+            return ids
 
 def procesar(svc):
     estado = _cargar_estado()
@@ -157,42 +423,90 @@ def procesar(svc):
     ops = set(estado.get("ops", []))
     baseline = int(estado.get("baseline_ms", 0))
     after_s = max(0, baseline // 1000 - 60)
-    q = f"from:{REMITENTE} after:{after_s}"
-    res = svc.users().messages().list(userId="me", q=q, maxResults=30).execute()
-    mensajes = res.get("messages", []) or []
 
-    pendientes = []
-    for m in mensajes:
-        full = svc.users().messages().get(userId="me", id=m["id"], format="full").execute()
-        idate = int(full.get("internalDate", 0))
+    pendientes, vistos = [], []
+    for msg_id in _listar(svc, f"{QUERY_FROM} after:{after_s}", limite=300):
+        idate, res = _leer_mensaje(svc, msg_id)
         if idate <= baseline:
             continue
-        datos = parsear(_extraer_html(full["payload"]))
-        if not datos:
-            continue
-        op = datos.get("op") or m["id"]
-        if op in ops:
-            continue
-        pendientes.append((idate, op, datos))
+        vistos.append(idate)
+        if res and res["clave"] not in ops:
+            pendientes.append((idate, res))
 
-    pendientes.sort()
-    for idate, op, datos in pendientes:
-        if _registrar(datos):
-            ops.add(op)
-            baseline = max(baseline, idate)
-            logging.info("Registrado: S/ %.2f en %s (op %s)", datos["monto"], datos["empresa"], op)
-            notificar_telegram(
-                f"Registrado automaticamente: S/ {datos['monto']:.2f} en {datos['empresa']} "
-                f"(BCP, {datos['metodo']}).")
+    registros = sheets.obtener_todos() if any(r["movs"] for _, r in pendientes) else []
+    fallidos = []
+    for idate, res in sorted(pendientes, key=lambda x: x[0]):
+        if res["aviso"]:
+            notificar_telegram(f"Correo no registrado: {res['aviso']}")
+            ops.add(res["clave"])
+            logging.info("Aviso (%s): %s", res["clave"], res["aviso"])
+            continue
+        if _ya_en_sheet(res, registros):
+            ops.add(res["clave"])
+            logging.info("Ya estaba en el Sheet, omitido (%s)", res["clave"])
+            continue
+        if _registrar(res):
+            ops.add(res["clave"])
+            logging.info("Registrado (%s): %s", res["clave"], describir(res))
+            notificar_telegram(f"Registrado automaticamente: {describir(res)}")
         else:
-            logging.error("No se pudo registrar op %s", op)
+            fallidos.append(idate)
+            logging.error("No se pudo registrar %s", res["clave"])
 
-    estado["ops"] = list(ops)[-500:]
+    # Avanzamos el baseline sobre todo lo revisado (también correos no reconocidos, p. ej. publicidad),
+    # salvo que algo haya fallado: entonces nos quedamos justo antes para reintentarlo.
+    if fallidos:
+        baseline = max(baseline, min(fallidos) - 1)
+    elif vistos:
+        baseline = max(baseline, max(vistos))
+    estado["ops"] = list(ops)[-1000:]
     estado["baseline_ms"] = baseline
     _guardar_estado(estado)
 
+def importar_desde(svc, desde, aplicar=False):
+    """Revisa correos desde una fecha (YYYY-MM-DD). Sin aplicar=True solo muestra lo que haría."""
+    after_s = int(datetime.strptime(desde, "%Y-%m-%d").timestamp())
+    estado = _cargar_estado() or {"baseline_ms": int(time.time() * 1000), "ops": []}
+    ops = set(estado.get("ops", []))
+    registros = sheets.obtener_todos()
+    resultados = []
+    for msg_id in _listar(svc, f"{QUERY_FROM} after:{after_s}"):
+        idate, res = _leer_mensaje(svc, msg_id)
+        if res:
+            resultados.append((idate, res))
+    print(f"{len(resultados)} correos de movimientos desde {desde}:\n")
+    nuevos = 0
+    for idate, res in sorted(resultados, key=lambda x: x[0]):
+        if res["clave"] in ops or (res["movs"] and _ya_en_sheet(res, registros)):
+            marca = "YA REGISTRADO "
+        elif res["aviso"]:
+            marca = "AVISO         "
+        else:
+            marca = "NUEVO         "
+            nuevos += 1
+            if aplicar and _registrar(res):
+                ops.add(res["clave"])
+                marca = "REGISTRADO    "
+        print(f"{marca}{res['dt']:%d/%m/%Y %H:%M}  {describir(res)}")
+    if aplicar:
+        estado["ops"] = list(ops)[-1000:]
+        _guardar_estado(estado)
+    else:
+        print(f"\n{nuevos} nuevos. Nada se escribió; agrega --aplicar para registrarlos.")
+
 def main():
+    ap = argparse.ArgumentParser(description="Lector de correos BCP / Yape / Banco de la Nación")
+    ap.add_argument("--desde", help="Importar correos desde esta fecha (YYYY-MM-DD)")
+    ap.add_argument("--aplicar", action="store_true", help="Con --desde: registrar de verdad")
+    args = ap.parse_args()
+    if args.desde:
+        importar_desde(gmail_service(), args.desde, aplicar=args.aplicar)
+        return
+
     logging.info("Email watcher iniciado (revisa cada %ss).", INTERVALO)
+    if not (MIS_CELULARES or TITULAR):
+        logging.warning("MI_CELULAR/TITULAR_NOMBRE no definidos: las transferencias BN a tu Yape "
+                        "se registrarán como gasto.")
     while True:
         try:
             procesar(gmail_service())

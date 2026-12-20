@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 from datetime import datetime, timedelta
@@ -64,6 +65,40 @@ def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, 
         print(f"Error al registrar: {e}")
         return False
 
+TIPO_TRANSFERENCIA = "Transferencia"
+
+def ref_transferencia() -> str:
+    """Identificador único que une las 2 filas de una transferencia (va en Observaciones)."""
+    return "Ref T" + datetime.now().strftime("%Y%m%d%H%M%S%f")
+
+def registrar_transferencia(fecha, hora, origen, destino, monto, descripcion="",
+                            metodo="Transferencia", observaciones="", dt=None, ref=None) -> bool:
+    """Registra una transferencia entre cuentas propias como 2 filas:
+    salida (monto negativo) en la cuenta origen y entrada (monto positivo) en la destino.
+    No cuenta como ingreso ni gasto; ambas filas comparten la misma 'Ref' para borrarlas juntas."""
+    try:
+        sheet = _con_reintentos(get_sheet)
+        base = dt or datetime.now()
+        ref = ref or ref_transferencia()
+        obs = f"{observaciones} · {ref}" if observaciones else ref
+        monto = abs(float(monto))
+        mes, anio = mes_actual(base), base.year
+        filas = [
+            [fecha, hora, TIPO_TRANSFERENCIA, origen, metodo, -monto,
+             descripcion or f"Transferencia a {destino}", obs, mes, anio],
+            [fecha, hora, TIPO_TRANSFERENCIA, destino, metodo, monto,
+             descripcion or f"Transferencia desde {origen}", obs, mes, anio],
+        ]
+        sheet.append_rows(filas, value_input_option="RAW")
+        return True
+    except Exception as e:
+        print(f"Error al registrar transferencia: {e}")
+        return False
+
+def _ref_de(observaciones: str):
+    m = re.search(r"Ref T\d{14,20}", str(observaciones or ""))
+    return m.group(0) if m else None
+
 # ── Lectura / helpers ─────────────────────────────────────────────────────────
 
 def obtener_todos():
@@ -97,6 +132,15 @@ def _gastos_por_cuenta(gastos):
         por[cu] = por.get(cu, 0) + _monto(r)
     return por
 
+def _linea_transferencias(movs):
+    """'Transferencias: entraron S/ X · salieron S/ Y' o None si no hay."""
+    trf = _por_tipo(movs, TIPO_TRANSFERENCIA)
+    if not trf:
+        return None
+    entra = sum(_monto(r) for r in trf if _monto(r) > 0)
+    sale = -sum(_monto(r) for r in trf if _monto(r) < 0)
+    return f"Transferencias: entraron S/ {entra:.2f} · salieron S/ {sale:.2f}"
+
 # ── Resúmenes ───────────────────────────────────────────────────────────────
 
 def obtener_resumen_mes() -> str:
@@ -126,13 +170,15 @@ def obtener_resumen_mes() -> str:
                 p = (v / gastos * 100) if gastos > 0 else 0
                 L.append(f"{cu}: S/ {v:.2f} ({p:.0f}%)")
 
-        L.append(f"\n{len(regs)} movimientos")
+        n_trf = len(_por_tipo(regs, TIPO_TRANSFERENCIA)) // 2
+        extra = f" (+{n_trf} transferencias entre cuentas)" if n_trf else ""
+        L.append(f"\n{len(regs) - n_trf * 2} movimientos{extra}")
         return "\n".join(L)
     except Exception as e:
         print(f"Error resumen mes: {e}")
         return "No se pudo obtener el resumen."
 
-def _formatear_periodo(movs, titulo) -> str:
+def _formatear_periodo(movs, titulo, por_cuenta=False) -> str:
     if not movs:
         return f"No hay movimientos en *{titulo}*."
     gastos_l = _por_tipo(movs, "Gasto")
@@ -146,6 +192,10 @@ def _formatear_periodo(movs, titulo) -> str:
         L.append("\n*Gastos por cuenta:*")
         for cu, v in sorted(_gastos_por_cuenta(gastos_l).items(), key=lambda x: -x[1]):
             L.append(f"{cu}: S/ {v:.2f}")
+    if por_cuenta:
+        linea = _linea_transferencias(movs)
+        if linea:
+            L.append("\n" + linea)
     L.append(f"\n{len(movs)} movimientos")
     return "\n".join(L)
 
@@ -179,7 +229,7 @@ def obtener_resumen_cuenta(cuenta: str) -> str:
     try:
         movs = [r for r in _filtrar_mes(obtener_todos())
                 if str(r.get("Cuenta", "")).strip().lower() == cuenta.lower()]
-        return _formatear_periodo(movs, f"{cuenta} - {mes_actual()}")
+        return _formatear_periodo(movs, f"{cuenta} - {mes_actual()}", por_cuenta=True)
     except Exception as e:
         print(f"Error cuenta: {e}")
         return "No se pudo obtener el resumen."
@@ -199,7 +249,7 @@ def obtener_resumen_cuenta_desde(cuenta: str, fecha_desde_str: str) -> str:
                     movs.append(r)
             except Exception:
                 continue
-        return _formatear_periodo(movs, f"{cuenta} desde {fecha_desde_str}")
+        return _formatear_periodo(movs, f"{cuenta} desde {fecha_desde_str}", por_cuenta=True)
     except Exception as e:
         print(f"Error cuenta desde: {e}")
         return "Formato de fecha incorrecto. Usa DD/MM. Ejemplo: /bcp 01/05"
@@ -247,7 +297,17 @@ def borrar_fila(fila: int) -> tuple:
         if fila < 2 or fila > len(todos):
             return False, "Ese movimiento ya no existe."
         info = " | ".join(str(v) for v in todos[fila - 1][:7])
-        _con_reintentos(lambda: sheet.delete_rows(fila))
+        filas = [fila]
+        enc = todos[0]
+        reg = dict(zip(enc, todos[fila - 1]))
+        if str(reg.get("Tipo", "")).strip().lower() == TIPO_TRANSFERENCIA.lower():
+            ref = _ref_de(reg.get("Observaciones", ""))
+            if ref:
+                filas = [i for i in range(2, len(todos) + 1)
+                         if ref in str(dict(zip(enc, todos[i - 1])).get("Observaciones", ""))]
+                info += " (y su fila pareja)" if len(filas) > 1 else ""
+        for f in sorted(filas, reverse=True):  # de abajo hacia arriba para no correr índices
+            _con_reintentos(lambda f=f: sheet.delete_rows(f))
         return True, info
     except Exception as e:
         print(f"Error borrar fila: {e}")
@@ -266,6 +326,9 @@ def editar_fila(fila: int, tipo, cuenta, metodo, monto, descripcion, observacion
         todos = _con_reintentos(lambda: sheet.get_all_values())
         if fila < 2 or fila > len(todos):
             return False, "Ese movimiento ya no existe."
+        actual = dict(zip(todos[0], todos[fila - 1]))
+        if TIPO_TRANSFERENCIA.lower() in (str(actual.get("Tipo", "")).strip().lower(), str(tipo).lower()):
+            return False, "Las transferencias no se editan: bórrala y regístrala de nuevo."
         fecha = todos[fila - 1][0]
         hora = todos[fila - 1][1] if len(todos[fila - 1]) > 1 else ""
         try:
