@@ -17,6 +17,7 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 - **Ingresos fijos** (`/ingresos`): para ingresos sin correo (p. ej. la subvención). Desde el día de pago, el bot pregunta cada mañana (10 am) si ya llegó, con botones *Llegó*, *Llegó otro monto*, *Aún no* y *Este mes no*; si ya lo registraste a mano no pregunta. `/saldo` también lo reconoce al cuadrar. Se guarda en `ingresos_fijos.json` (no versionado).
 - **Análisis sin categorías** (por comercio): `/top` (dónde más gastaste), `/suscripciones` (cobros mensuales repetidos, si se atrasan o parecen canceladas; el lector avisa si una sube de precio), `/mes` con ritmo vs. el mes pasado y proyección al cierre, `/mes 11` para otros meses y `/tendencia` (gráfico de 6 meses).
 - **Vigilancia del lector** (`/estado`): si el lector de correos falla 3 ciclos seguidos (o pierde el permiso de Gmail) te avisa por Telegram, y el bot avisa si deja de dar señales 20 min (servicio detenido o colgado); también avisa cuando se recupera.
+- **Atajos** (`/atajo pasaje 1.50 bcp yape`, `/atajos`): gastos repetidos sin correo registrados con un toque desde un mensaje fijado arriba del chat, o escribiendo solo el nombre (`pasaje`). Se guardan en `atajos.json` (no versionado).
 - **Saldos** (`/saldos`, `/saldo bcp 8.30`): saldo estimado por cuenta desde un saldo inicial real; al cuadrar con tu app, la diferencia se registra como "Gastos no registrados (cuadre)" (pagos chicos sin correo, p. ej. el bus). Se guarda en `saldos.json` (no versionado).
 - **Dashboard del mes** (`/mes`): ingresos, gastos, ahorro, saldo, % de ahorro y desglose por cuenta.
 - **Gráficos** (`/grafico`): barras Ingresos/Gastos/Ahorro y gastos por día (matplotlib).
@@ -49,7 +50,7 @@ gastos-bot/
 │   ├── email_watcher.py # Lector de correos BCP / Yape / BN -> Sheet
 │   ├── analisis.py      # /top, /suscripciones, ritmo y proyección
 │   ├── graficos.py      # Gráficos PNG (mes y tendencia)
-│   ├── saldos.py · ingresos.py · presupuestos.py · notif.py · vigia.py
+│   ├── saldos.py · ingresos.py · presupuestos.py · notif.py · vigia.py · atajos.py
 ├── tests/
 │   ├── correr.py        # Corre todas las pruebas: python tests/correr.py
 │   └── test_*.py        # Pruebas con Sheet/Gmail/Telegram simulados y datos inventados
@@ -175,6 +176,7 @@ El script corre las pruebas, respalda la versión actual en la VM (`backups/`, g
 | `/semana` | Últimos 7 días |
 | `/grafico` | Gráfico visual del mes |
 | `/bcp` · `/bn` · `/efectivo` | Resumen de la cuenta este mes (`/bcp DD/MM` desde una fecha) |
+| `/atajo pasaje 1.50 bcp yape` · `/atajos` | Crear un atajo · botones de un toque (mensaje fijado) |
 | `/saldos` · `/saldo bcp 8.30` | Saldo estimado por cuenta · cuadrar con tu saldo real |
 | `/ingresos` · `/ingresos subvencion 1000 bn 1` | Ingresos fijos: ver / crear o cambiar (nombre, monto, cuenta, día) |
 | `/top` · `/top 11` | Comercios donde más gastaste (este mes u otro) |

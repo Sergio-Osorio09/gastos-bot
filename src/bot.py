@@ -24,6 +24,7 @@ import notif
 import ingresos
 import analisis
 import vigia
+import atajos
 import sheets
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -69,6 +70,12 @@ Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con bo
 *Por cuenta:*
 /bcp · /bn · /efectivo — Resumen de la cuenta este mes
 /bcp DD/MM — Desde esa fecha
+
+*Atajos (gastos repetidos sin correo, con un toque):*
+/atajo pasaje 1.50 bcp yape — Crear/cambiar un atajo (nombre, monto, cuenta, metodo opcional)
+/atajos — Botones fijados arriba del chat; tocas uno y se registra
+Tambien puedes escribir solo el nombre: `pasaje`
+/atajo pasaje off — Quitar un atajo
 
 *Saldos:*
 /saldos — Saldo estimado de cada cuenta
@@ -497,6 +504,10 @@ async def registrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if r:
         await renombrar(update, context, r)
         return
+    encontrado = atajos.buscar(update.message.text)
+    if encontrado and not context.user_data.get("ingreso_otro"):
+        await registrar_atajo(context, update.message.reply_text, encontrado[0], update.message.chat_id)
+        return
     io = context.user_data.pop("ingreso_otro", None)
     if io:
         try:
@@ -708,13 +719,129 @@ async def boton_ingreso(query, context, data):
         ingresos.marcar(clave, key, "omitido")
         await query.edit_message_text(f"Listo, no te pregunto mas por la {fijo['nombre']} de este mes.")
 
+# ── Atajos ────────────────────────────────────────────────────────────────────
+
+METODOS_ATAJO = {"yape": "Yape", "plin": "Plin", "efectivo": "Efectivo", "tarjeta": "Tarjeta débito",
+                 "debito": "Tarjeta débito", "débito": "Tarjeta débito", "transferencia": "Transferencia"}
+
+def teclado_atajos():
+    filas = atajos.botones()
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in f] for f in filas]) if filas else None
+
+async def registrar_atajo(context, enviar, k, chat_id):
+    ref, a = atajos.registrar(k)
+    if not a:
+        await enviar("Ese atajo ya no existe (mira /atajos).")
+        return
+    if not ref:
+        await enviar("Error al guardar. Revisa la conexion con Google Sheets.")
+        return
+    texto = f"Registrado: {a['descripcion']} S/ {a['monto']:.2f} ({a['cuenta']}, {a['metodo']})"
+    try:
+        veces, total = atajos.hoy(a)
+        if veces > 1:
+            texto += f"\nHoy: {veces} veces, S/ {total:.2f}"
+    except Exception as e:
+        logging.warning("No se pudo contar el atajo de hoy: %s", e)
+    await enviar(texto, reply_markup=teclado_acciones(ref[0] or 0, ref[1]))
+    await alerta_presupuesto(context, chat_id, a["cuenta"])
+
+async def publicar_tablero(context, chat_id):
+    """Envía el mensaje con los botones de atajos y lo fija arriba del chat (reemplaza al anterior)."""
+    data = atajos.cargar()
+    teclado = teclado_atajos()
+    if not teclado:
+        return
+    msg = await context.bot.send_message(chat_id=chat_id, text="Atajos: toca uno para registrarlo",
+                                         reply_markup=teclado)
+    viejo = data.get("mensaje")
+    try:
+        if viejo:
+            await context.bot.unpin_chat_message(chat_id=chat_id, message_id=viejo)
+    except Exception as e:
+        logging.info("No se pudo desfijar el tablero anterior: %s", e)
+    try:
+        await context.bot.pin_chat_message(chat_id=chat_id, message_id=msg.message_id, disable_notification=True)
+    except Exception as e:
+        logging.warning("No se pudo fijar el tablero de atajos: %s", e)
+    data["mensaje"] = msg.message_id
+    atajos.guardar(data)
+
+async def refrescar_tablero(context, chat_id):
+    """Actualiza los botones del mensaje fijado (si existe) tras crear/cambiar/quitar un atajo."""
+    data = atajos.cargar()
+    if not data.get("mensaje"):
+        await publicar_tablero(context, chat_id)
+        return
+    teclado = teclado_atajos()
+    try:
+        if teclado:
+            await context.bot.edit_message_reply_markup(chat_id=chat_id, message_id=data["mensaje"], reply_markup=teclado)
+        else:
+            await context.bot.edit_message_text(chat_id=chat_id, message_id=data["mensaje"],
+                                                text="No tienes atajos. Crea uno: /atajo pasaje 1.50 bcp yape")
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            return
+        logging.info("Tablero de atajos no editable (%s); publico uno nuevo", e)
+        data.pop("mensaje", None)
+        atajos.guardar(data)
+        await publicar_tablero(context, chat_id)
+
+async def atajos_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_autorizado(update): return
+    if not atajos.cargar()["atajos"]:
+        await update.message.reply_text(atajos.listado())
+        return
+    await publicar_tablero(context, update.message.chat_id)
+
+async def atajo_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/atajo <nombre> <monto> <cuenta> [metodo] | /atajo <nombre> off | /atajo"""
+    if not es_autorizado(update): return
+    args = context.args or []
+    chat_id = update.message.chat_id
+    if not args:
+        await update.message.reply_text(atajos.listado())
+        return
+    if len(args) >= 2 and args[-1].lower() in ("off", "quitar", "borrar"):
+        ok = atajos.quitar(" ".join(args[:-1]))
+        await update.message.reply_text("Atajo quitado." if ok else "No existe ese atajo (mira /atajo).")
+        if ok:
+            await refrescar_tablero(context, chat_id)
+        return
+    i = next((j for j, a in enumerate(args) if re.fullmatch(r"\d+(?:[.,]\d{1,2})?", a)), None)
+    uso = "Uso: /atajo pasaje 1.50 bcp yape  (nombre, monto, cuenta y metodo opcional)"
+    if not i or i + 1 >= len(args):
+        await update.message.reply_text(uso)
+        return
+    nombre, monto = " ".join(args[:i]), float(args[i].replace(",", "."))
+    cuenta = CUENTAS.get(args[i + 1].lower()) or ALIAS_CUENTA.get(args[i + 1].lower())
+    if not cuenta or monto <= 0:
+        await update.message.reply_text(uso + f"\nCuentas: {', '.join(CUENTAS.keys())}")
+        return
+    resto = " ".join(args[i + 2:]).strip().lower()
+    metodo = METODOS_ATAJO.get(resto, resto.capitalize()) if resto else METODO_POR_CUENTA[cuenta]
+    ok, info = atajos.fijar(nombre, monto, cuenta, metodo)
+    if not ok:
+        await update.message.reply_text(info)
+        return
+    a = atajos.cargar()["atajos"][info]
+    await update.message.reply_text(
+        f"Atajo listo: {a['descripcion']} S/ {a['monto']:.2f} ({a['cuenta']}, {a['metodo']}).\n"
+        f"Tocalo en el mensaje fijado o escribe: {info}")
+    await refrescar_tablero(context, chat_id)
+
 async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.from_user.id != TU_CHAT_ID:
         await query.answer("No autorizado")
         return
-    await query.answer()
     data = query.data
+    if data.startswith("at:"):
+        await query.answer("Registrando...")
+        await registrar_atajo(context, query.message.reply_text, data[3:], query.message.chat_id)
+        return
+    await query.answer()
 
     if data == "cancel":
         context.user_data.pop("pending", None)
@@ -873,6 +1000,8 @@ async def post_init(app: Application):
         BotCommand("bcp", "Resumen BCP este mes"),
         BotCommand("bn", "Resumen Banco de la Nación este mes"),
         BotCommand("efectivo", "Resumen efectivo este mes"),
+        BotCommand("atajos", "Botones de gastos rapidos (pasaje...)"),
+        BotCommand("atajo", "Crear atajo: /atajo pasaje 1.50 bcp yape"),
         BotCommand("saldos", "Saldo estimado de cada cuenta"),
         BotCommand("saldo", "Cuadrar saldo real: /saldo bcp 8.30"),
         BotCommand("ingresos", "Ingresos fijos (subvencion)"),
@@ -900,6 +1029,8 @@ def main():
     app.add_handler(CommandHandler("bcp", cuenta_handler))
     app.add_handler(CommandHandler("bn", cuenta_handler))
     app.add_handler(CommandHandler("efectivo", cuenta_handler))
+    app.add_handler(CommandHandler("atajos", atajos_cmd))
+    app.add_handler(CommandHandler("atajo", atajo_cmd))
     app.add_handler(CommandHandler("saldos", ver_saldos))
     app.add_handler(CommandHandler("saldo", saldo))
     app.add_handler(CommandHandler("ingresos", ingresos_cmd))
