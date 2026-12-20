@@ -19,6 +19,7 @@ import re
 import sys
 import json
 import time
+import socket
 import base64
 import argparse
 import unicodedata
@@ -35,6 +36,7 @@ import sheets
 import presupuestos
 import notif
 import analisis
+import vigia
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -441,8 +443,10 @@ def notificar_telegram(texto, botones=None):
         datos = urllib.parse.urlencode(campos).encode()
         urllib.request.urlopen(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", data=datos, timeout=15)
+        return True
     except Exception as e:
         logging.warning("No se pudo notificar por Telegram: %s", e)
+        return False
 
 # ── Registro ──────────────────────────────────────────────────────────────────
 
@@ -606,6 +610,10 @@ def procesar(svc):
         baseline = max(baseline, max(vistos))
     estado["ops"] = list(ops)[-1000:]
     estado["baseline_ms"] = baseline
+    if fallidos:
+        # Se reintenta en el próximo ciclo; para la vigilancia cuenta como ciclo fallido.
+        _guardar_estado(estado)
+        raise RuntimeError(f"No se pudieron registrar {len(fallidos)} movimiento(s) en el Sheet")
     _guardar_estado(estado)
 
 def importar_desde(svc, desde, aplicar=False):
@@ -657,11 +665,21 @@ def main():
     if not (MIS_CELULARES or TITULAR):
         logging.warning("MI_CELULAR/TITULAR_NOMBRE no definidos: las transferencias BN a tu Yape "
                         "se registrarán como gasto.")
+    socket.setdefaulttimeout(90)  # que una llamada colgada a Gmail/Sheets no congele el lector
     while True:
         try:
             procesar(gmail_service())
+            aviso = vigia.ciclo_ok()
+            if aviso:
+                notificar_telegram(aviso)
         except Exception as e:
             logging.error("Error en el ciclo: %s", e)
+            try:
+                aviso = vigia.ciclo_fallo(e)
+                if aviso and notificar_telegram(aviso):
+                    vigia.marcar_avisado()
+            except Exception as e2:
+                logging.error("Error en la vigilancia: %s", e2)
         time.sleep(INTERVALO)
 
 if __name__ == "__main__":

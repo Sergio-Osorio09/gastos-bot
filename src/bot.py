@@ -22,6 +22,7 @@ import saldos
 import notif
 import ingresos
 import analisis
+import vigia
 import sheets
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -62,6 +63,7 @@ Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con bo
 /tendencia — Grafico de gastos de los ultimos 6 meses
 /top — Comercios donde mas gastaste este mes (/top 11 para otro mes)
 /suscripciones — Cobros que se repiten cada mes y su estado
+/estado — Si el lector de correos esta funcionando (te aviso solo si falla)
 
 *Por cuenta:*
 /bcp · /bn · /efectivo — Resumen de la cuenta este mes
@@ -251,6 +253,20 @@ async def suscripciones_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logging.error("Error en /suscripciones", exc_info=e)
         texto = "No se pudieron revisar las suscripciones."
     await update.message.reply_text(texto, parse_mode="Markdown")
+
+async def estado(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_autorizado(update): return
+    await update.message.reply_text(vigia.texto_estado(), parse_mode="Markdown")
+
+async def vigilar_lector(context: ContextTypes.DEFAULT_TYPE):
+    """Cada 15 min: avisa si el lector de correos dejó de dar señales (o si volvió)."""
+    try:
+        aviso = vigia.revisar_latido()
+    except Exception as e:
+        logging.error("Error vigilando el lector: %s", e)
+        return
+    if aviso:
+        await context.bot.send_message(chat_id=TU_CHAT_ID, text=aviso)
 
 async def tendencia(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
@@ -863,6 +879,7 @@ async def post_init(app: Application):
         BotCommand("ultimos", "Últimos movimientos (editar/borrar)"),
         BotCommand("editar", "Editar el último movimiento"),
         BotCommand("borrar", "Borrar el último movimiento"),
+        BotCommand("estado", "Estado del lector de correos"),
         BotCommand("ayuda", "Ver la ayuda"),
     ])
 
@@ -878,6 +895,7 @@ def main():
     app.add_handler(CommandHandler("tendencia", tendencia))
     app.add_handler(CommandHandler("top", top_cmd))
     app.add_handler(CommandHandler("suscripciones", suscripciones_cmd))
+    app.add_handler(CommandHandler("estado", estado))
     app.add_handler(CommandHandler("bcp", cuenta_handler))
     app.add_handler(CommandHandler("bn", cuenta_handler))
     app.add_handler(CommandHandler("efectivo", cuenta_handler))
@@ -901,6 +919,9 @@ def main():
 
     # Ingresos fijos: todos los días 10am hora de Lima (solo escribe si hay alguno pendiente).
     app.job_queue.run_daily(recordar_ingresos, time=dtime(10, 0, tzinfo=LIMA))
+
+    # Vigilancia del lector de correos: cada 15 min (la primera a los 2 min de arrancar).
+    app.job_queue.run_repeating(vigilar_lector, interval=15 * 60, first=120)
 
     print("Bot corriendo...")
     app.run_polling()

@@ -16,6 +16,7 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 - **Botones en las notificaciones automáticas:** cada registro por correo llega con *Borrar*, *Es transferencia mia* (convierte el gasto/ingreso en transferencia entre tus cuentas, conservando el `Op`) y *Cambiar descripcion*.
 - **Ingresos fijos** (`/ingresos`): para ingresos sin correo (p. ej. la subvención). Desde el día de pago, el bot pregunta cada mañana (10 am) si ya llegó, con botones *Llegó*, *Llegó otro monto*, *Aún no* y *Este mes no*; si ya lo registraste a mano no pregunta. `/saldo` también lo reconoce al cuadrar. Se guarda en `ingresos_fijos.json` (no versionado).
 - **Análisis sin categorías** (por comercio): `/top` (dónde más gastaste), `/suscripciones` (cobros mensuales repetidos, si se atrasan o parecen canceladas; el lector avisa si una sube de precio), `/mes` con ritmo vs. el mes pasado y proyección al cierre, `/mes 11` para otros meses y `/tendencia` (gráfico de 6 meses).
+- **Vigilancia del lector** (`/estado`): si el lector de correos falla 3 ciclos seguidos (o pierde el permiso de Gmail) te avisa por Telegram, y el bot avisa si deja de dar señales 20 min (servicio detenido o colgado); también avisa cuando se recupera.
 - **Saldos** (`/saldos`, `/saldo bcp 8.30`): saldo estimado por cuenta desde un saldo inicial real; al cuadrar con tu app, la diferencia se registra como "Gastos no registrados (cuadre)" (pagos chicos sin correo, p. ej. el bus). Se guarda en `saldos.json` (no versionado).
 - **Dashboard del mes** (`/mes`): ingresos, gastos, ahorro, saldo, % de ahorro y desglose por cuenta.
 - **Gráficos** (`/grafico`): barras Ingresos/Gastos/Ahorro y gastos por día (matplotlib).
@@ -160,6 +161,7 @@ sudo systemctl stop gastos-bot       # Detener
 | `/top` · `/top 11` | Comercios donde más gastaste (este mes u otro) |
 | `/suscripciones` | Cobros que se repiten cada mes y su estado |
 | `/tendencia` | Gráfico de gastos de los últimos 6 meses |
+| `/estado` | Si el lector de correos está funcionando |
 | `/presupuesto` | Ver estado · `/presupuesto bcp 200` fijar · `/presupuesto efectivo off` quitar |
 | `/ultimos` | Últimos 5 movimientos con botones de editar / borrar |
 | `/editar` · `/borrar` | Editar / borrar el último movimiento (borrar una transferencia elimina sus 2 filas; las transferencias no se editan) |
