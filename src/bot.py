@@ -19,6 +19,8 @@ from sheets import (
 import graficos
 import presupuestos
 import saldos
+import notif
+import sheets
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TU_CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0"))
@@ -139,6 +141,17 @@ def teclado_acciones(fila, h) -> InlineKeyboardMarkup:
         InlineKeyboardButton("Editar", callback_data=f"editrow:{fila}:{h}"),
         InlineKeyboardButton("Borrar", callback_data=f"delrow:{fila}:{h}"),
     ]])
+
+def teclado_notif(fila, h, tipo) -> InlineKeyboardMarkup:
+    """Botones de una notificación automática (mismos que envía el lector de correos)."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in fila_b]
+                                 for fila_b in notif.botones(fila, h, tipo)])
+
+# Lo que el bot agrega debajo de una notificación empieza con SEP; el texto original es lo de antes.
+SEP = "\n\n» "
+
+def _texto_base(texto: str) -> str:
+    return (texto or "").split(SEP)[0]
 
 def md(texto) -> str:
     """Escapa los caracteres especiales de Markdown en texto del Sheet o del usuario
@@ -354,8 +367,28 @@ async def borrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ── Flujo de registro ───────────────────────────────────────────────────────────
 
+async def renombrar(update: Update, context: ContextTypes.DEFAULT_TYPE, r: dict):
+    """Aplica la nueva descripción pedida desde el botón 'Cambiar descripcion'."""
+    texto = update.message.text.strip()[:80]
+    ok, msg, ref = sheets.cambiar_descripcion(r["fila"], r["h"], texto)
+    if not ok:
+        await update.message.reply_text(f"No se pudo cambiar: {msg}")
+        return
+    await update.message.reply_text(f"Descripcion actualizada: {texto}")
+    try:  # refresca la notificación original (los botones viejos apuntan a la huella anterior)
+        await context.bot.edit_message_text(
+            chat_id=r["chat_id"], message_id=r["message_id"],
+            text=r["texto"] + f"{SEP}Descripcion: {texto}",
+            reply_markup=teclado_notif(ref[0], ref[1], "Gasto"))
+    except Exception as e:
+        logging.warning("No se pudo actualizar la notificacion: %s", e)
+
 async def registrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
+    r = context.user_data.pop("renombrar", None)
+    if r:
+        await renombrar(update, context, r)
+        return
     info = analizar_mensaje(update.message.text)
     if not info:
         await update.message.reply_text(
@@ -472,6 +505,52 @@ async def finalizar_registro(context, message, query):
     if ok and tipo == "Gasto":
         await alerta_presupuesto(context, chat_id, cuenta)
 
+async def boton_notificacion(query, context, data):
+    """Botones de las notificaciones automáticas: Borrar / Es transferencia mia / Cambiar descripcion."""
+    accion, fila, h, extra = notif.parsear(data)
+    base = _texto_base(query.message.text)
+
+    if accion == "del":
+        ok, info = borrar_fila(fila, h)
+        await query.edit_message_text(base + (f"{SEP}Borrado." if ok else f"{SEP}{info}"))
+        return
+
+    if accion == "trf":
+        real, r = sheets.obtener_fila(fila, h)
+        if not real:
+            await query.edit_message_text(base + f"{SEP}Ese movimiento ya no existe.")
+            return
+        cuenta = r.get("Cuenta", "")
+        es_ingreso = str(r.get("Tipo", "")).lower() == "ingreso"
+        pregunta = "Desde que cuenta tuya vino?" if es_ingreso else "A que cuenta tuya fue?"
+        opciones = [InlineKeyboardButton(nombre, callback_data=f"n:trfc:{fila}:{h}:{key}")
+                    for key, nombre in CUENTAS.items() if nombre != cuenta]
+        await query.edit_message_text(
+            base + f"{SEP}{pregunta}",
+            reply_markup=InlineKeyboardMarkup([opciones, [
+                InlineKeyboardButton("Volver", callback_data=f"n:back:{fila}:{h}")]]))
+        return
+
+    if accion == "trfc":
+        ok, msg, ref = sheets.convertir_en_transferencia(fila, h, CUENTAS.get(extra, extra))
+        if ok:
+            await query.edit_message_text(base + f"{SEP}Convertido en transferencia {msg} (ya no cuenta como gasto ni ingreso).",
+                                          reply_markup=teclado_notif(ref[0], ref[1], TRANSFERENCIA))
+        else:
+            await query.edit_message_text(base + f"{SEP}{msg}")
+        return
+
+    if accion == "back":
+        await query.edit_message_text(base, reply_markup=teclado_notif(fila, h, "Gasto"))
+        return
+
+    if accion == "desc":
+        context.user_data["renombrar"] = {"fila": fila, "h": h, "chat_id": query.message.chat_id,
+                                          "message_id": query.message.message_id, "texto": base}
+        await query.message.reply_text("Enviame la nueva descripcion (ej: Pasaje bus).",
+                                       reply_markup=InlineKeyboardMarkup([[BOTON_CANCELAR]]))
+        return
+
 async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.from_user.id != TU_CHAT_ID:
@@ -484,6 +563,7 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("pending", None)
         context.user_data.pop("editando_fila", None)
         context.user_data.pop("cuadre", None)
+        context.user_data.pop("renombrar", None)
         await query.edit_message_text("Operacion cancelada.")
         return
 
@@ -492,6 +572,10 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("Esta operacion expiro. Enviame el movimiento de nuevo.")
             return
         await finalizar_registro(context, query.message, query)
+        return
+
+    if data.startswith("n:"):
+        await boton_notificacion(query, context, data)
         return
 
     if data.startswith("cuadre:"):

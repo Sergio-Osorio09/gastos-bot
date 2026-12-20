@@ -33,6 +33,7 @@ load_dotenv()
 
 import sheets
 import presupuestos
+import notif
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -428,11 +429,15 @@ def _guardar_estado(estado):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(estado, f)
 
-def notificar_telegram(texto):
+def notificar_telegram(texto, botones=None):
+    """Envía un mensaje al chat; botones: filas [(texto, callback_data)] (ver notif.py)."""
     if not (TELEGRAM_TOKEN and CHAT_ID):
         return
     try:
-        datos = urllib.parse.urlencode({"chat_id": CHAT_ID, "text": texto}).encode()
+        campos = {"chat_id": CHAT_ID, "text": texto}
+        if botones:
+            campos["reply_markup"] = json.dumps(notif.a_json(botones))
+        datos = urllib.parse.urlencode(campos).encode()
         urllib.request.urlopen(
             f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", data=datos, timeout=15)
     except Exception as e:
@@ -481,12 +486,13 @@ def _ya_en_sheet(res, registros):
                 return True
     return False
 
-def _registrar(res) -> bool:
-    """Registra todos los movimientos del resultado. True si se registró al menos uno."""
+def _registrar(res) -> list:
+    """Registra todos los movimientos del resultado. Devuelve [(fila, huella, tipo), ...] de lo
+    que se guardó (lista vacía = nada se registró)."""
     dt = res["dt"]
     fecha, hora = dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M")
     obs = _observaciones(res)
-    ok_alguno, fallo = False, False
+    refs, fallo = [], False
     for m in res["movs"]:
         if m["tipo"] == "Transferencia":
             ok = sheets.registrar_transferencia(fecha, hora, m["origen"], m["destino"], m["monto"],
@@ -494,11 +500,12 @@ def _registrar(res) -> bool:
         else:
             ok = sheets.registrar_movimiento(fecha, hora, m["tipo"], m["cuenta"], m["metodo"],
                                              m["monto"], m["descripcion"], obs, dt=dt)
-        ok_alguno |= bool(ok)
+        if ok:
+            refs.append((ok[0], ok[1], m["tipo"]))
         fallo |= not ok
-    if ok_alguno and fallo:
+    if refs and fallo:
         notificar_telegram(f"Registro parcial, revisa el Sheet: {describir(res)}")
-    return ok_alguno
+    return refs
 
 def _avisar_presupuesto(res):
     """Tras registrar gastos, avisa si alguna cuenta cruzó el 80 % / 100 % de su presupuesto."""
@@ -565,10 +572,11 @@ def procesar(svc):
             ops.add(res["clave"])
             logging.info("Ya estaba en el Sheet, omitido (%s)", res["clave"])
             continue
-        if _registrar(res):
+        refs = _registrar(res)
+        if refs:
             ops.add(res["clave"])
             logging.info("Registrado (%s): %s", res["clave"], describir(res))
-            notificar_telegram(f"Registrado automaticamente: {describir(res)}")
+            notificar_telegram(f"Registrado automaticamente: {describir(res)}", notif.botones(*refs[0]))
             _avisar_presupuesto(res)
         else:
             fallidos.append(idate)

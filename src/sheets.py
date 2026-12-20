@@ -390,3 +390,72 @@ def editar_fila(fila: int, h, tipo, cuenta, metodo, monto, descripcion, observac
     except Exception as e:
         print(f"Error editar fila: {e}")
         return False, str(e)
+
+# ── Acciones desde las notificaciones automáticas ─────────────────────────────
+
+def obtener_fila(fila: int, h):
+    """(fila_real, registro_dict) del movimiento (fila, huella), o (None, None) si ya no existe."""
+    try:
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
+        real = _localizar(todos, fila, h)
+        if not real:
+            return None, None
+        return real, dict(zip(todos[0], todos[real - 1]))
+    except Exception as e:
+        print(f"Error obtener fila: {e}")
+        return None, None
+
+def cambiar_descripcion(fila: int, h, texto: str) -> tuple:
+    """Cambia solo la Descripción. Devuelve (ok, mensaje, (fila, nueva_huella))."""
+    try:
+        sheet = _con_reintentos(get_sheet)
+        todos = _con_reintentos(lambda: sheet.get_all_values())
+        real = _localizar(todos, fila, h)
+        if not real:
+            return False, "Ese movimiento ya no existe.", None
+        col = ENCABEZADOS.index("Descripción") + 1
+        letra = chr(ord("A") + col - 1)
+        _con_reintentos(lambda: sheet.update(
+            range_name=f"{letra}{real}", values=[[texto]], value_input_option="RAW"))
+        nueva = todos[real - 1][:]
+        while len(nueva) < col:
+            nueva.append("")
+        nueva[col - 1] = texto
+        return True, "ok", (real, huella(nueva))
+    except Exception as e:
+        print(f"Error cambiar descripcion: {e}")
+        return False, str(e), None
+
+def convertir_en_transferencia(fila: int, h, otra_cuenta: str) -> tuple:
+    """Convierte un Gasto (sale de su cuenta hacia otra_cuenta) o un Ingreso (llega desde
+    otra_cuenta) en una Transferencia entre cuentas propias, conservando fecha, hora y
+    Observaciones (con el 'Op' anti-duplicados). Primero registra la transferencia y luego
+    borra la fila original. Devuelve (ok, mensaje, (fila, huella) de la transferencia)."""
+    real, r = obtener_fila(fila, h)
+    if not real:
+        return False, "Ese movimiento ya no existe.", None
+    tipo = str(r.get("Tipo", "")).strip().lower()
+    cuenta = str(r.get("Cuenta", "")).strip()
+    if tipo == "gasto":
+        origen, destino = cuenta, otra_cuenta
+    elif tipo == "ingreso":
+        origen, destino = otra_cuenta, cuenta
+    else:
+        return False, "Solo un gasto o un ingreso se puede convertir en transferencia.", None
+    if origen == destino:
+        return False, "El origen y el destino son la misma cuenta.", None
+    fecha, hora = str(r.get("Fecha", "")), str(r.get("Hora", ""))
+    try:
+        dt = datetime.strptime(f"{fecha} {hora}", "%d/%m/%Y %H:%M")
+    except ValueError:
+        dt = None
+    ref = registrar_transferencia(fecha, hora, origen, destino, abs(_monto(r)),
+                                  str(r.get("Descripción", "")), str(r.get("Método de pago", "")) or "Transferencia",
+                                  str(r.get("Observaciones", "")), dt=dt)
+    if not ref:
+        return False, "No se pudo registrar la transferencia; no se cambió nada.", None
+    ok, info = borrar_fila(real, h)
+    if not ok:
+        return False, f"Se registró la transferencia pero no se pudo borrar el original: {info}", ref
+    return True, f"{origen} -> {destino}", ref
