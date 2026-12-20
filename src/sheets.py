@@ -46,16 +46,32 @@ def _con_reintentos(operacion, intentos=3, espera=1.0):
             return operacion()
         except Exception as e:
             ultima_exc = e
+            _olvidar_conexion()  # la próxima vez se abre una conexión nueva
             if i < intentos - 1:
                 time.sleep(espera * (i + 1))
     raise ultima_exc
 
+# Abrir la hoja tarda ~1 s (leerla, ~0.25 s), así que la conexión se reusa entre consultas.
+# Cada lectura sigue pidiendo los datos al Sheet en ese momento (nada de datos guardados en
+# memoria): el lector de correos es otro proceso y escribe por su cuenta.
+CONEXION_MAX_SEG = 3600  # se reabre cada hora por precaución
+_conexion = {"hoja": None, "desde": 0.0}
+
+def _olvidar_conexion():
+    _conexion["hoja"] = None
+
 def get_sheet():
+    """La hoja 'Movimientos', reusando la conexión abierta (se reabre cada hora o tras un error)."""
+    hoja = _conexion["hoja"]
+    if hoja is not None and time.time() - _conexion["desde"] < CONEXION_MAX_SEG:
+        return hoja
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
     creds_dict = json.loads(creds_json)
     creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
     client = gspread.authorize(creds)
-    return client.open_by_key(SPREADSHEET_ID).worksheet(HOJA_NOMBRE)
+    hoja = client.open_by_key(SPREADSHEET_ID).worksheet(HOJA_NOMBRE)
+    _conexion["hoja"], _conexion["desde"] = hoja, time.time()
+    return hoja
 
 # ── Identificación de filas ───────────────────────────────────────────────────
 # Las filas se identifican por su número + una "huella" de sus columnas de texto
