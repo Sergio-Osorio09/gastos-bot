@@ -12,6 +12,8 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 - **Tipos de movimiento:** Gasto, Ingreso, Ahorro y **Transferencia** entre cuentas propias (`60 bn a bcp`). Una transferencia se guarda en 2 filas (salida negativa en el origen, entrada positiva en el destino, con la misma `Ref` en Observaciones) y no cuenta como gasto ni ingreso.
 - **Cuentas:** BCP (débito / Yape), BN — Banco de la Nación (débito, donde llega el sueldo) y Efectivo.
 - **Auto-registro por correo** (`src/email_watcher.py`, servicio aparte): consumos BCP, yapeos (`notificaciones@yape.pe`), compras con tarjeta BN y transferencias desde la App BN. Una transferencia BN a tu propio Yape se registra como Transferencia BN -> BCP (requiere `MI_CELULAR` / `TITULAR_NOMBRE` en `.env`). Importar correos pasados: `python src/email_watcher.py --desde 2026-12-01` (simulación) y luego con `--aplicar`.
+- **Correos reconocidos además:** recargas de la tarjeta del Corredor y pagos de servicio por Yape, Yape Promos, yapeos recibidos (Ingreso BCP; los que te envías tú desde el BN se ignoran para no duplicar la transferencia), devoluciones BCP (Gasto negativo), pagos de servicio BCP y Pago QR del BN.
+- **Saldos** (`/saldos`, `/saldo bcp 8.30`): saldo estimado por cuenta desde un saldo inicial real; al cuadrar con tu app, la diferencia se registra como "Gastos no registrados (cuadre)" (pagos chicos sin correo, p. ej. el bus). Se guarda en `saldos.json` (no versionado).
 - **Dashboard del mes** (`/mes`): ingresos, gastos, ahorro, saldo, % de ahorro y desglose por cuenta.
 - **Gráficos** (`/grafico`): barras Ingresos/Gastos/Ahorro y gastos por día (matplotlib).
 - **Presupuestos por cuenta** con alertas automáticas al 80 % y 100 % del límite.
@@ -150,6 +152,7 @@ sudo systemctl stop gastos-bot       # Detener
 | `/semana` | Últimos 7 días |
 | `/grafico` | Gráfico visual del mes |
 | `/bcp` · `/bn` · `/efectivo` | Resumen de la cuenta este mes (`/bcp DD/MM` desde una fecha) |
+| `/saldos` · `/saldo bcp 8.30` | Saldo estimado por cuenta · cuadrar con tu saldo real |
 | `/presupuesto` | Ver estado · `/presupuesto bcp 200` fijar · `/presupuesto efectivo off` quitar |
 | `/ultimos` | Últimos 5 movimientos con botones de editar / borrar |
 | `/editar` · `/borrar` | Editar / borrar el último movimiento (borrar una transferencia elimina sus 2 filas; las transferencias no se editan) |

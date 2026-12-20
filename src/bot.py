@@ -1,8 +1,7 @@
 import os
 import re
-import json
 import logging
-from datetime import datetime
+from datetime import datetime, time as dtime
 from dotenv import load_dotenv
 
 # Carga las variables del .env antes de importar sheets (que lee SPREADSHEET_ID al importarse)
@@ -14,10 +13,12 @@ from telegram.ext import (
 )
 from sheets import (
     registrar_movimiento, registrar_transferencia, obtener_resumen_mes, obtener_resumen_semana, obtener_resumen_dia,
-    obtener_resumen_cuenta, obtener_resumen_cuenta_desde, obtener_total_gastado_cuenta_mes,
-    obtener_ultimos, fila_ultimo, borrar_fila, borrar_ultimo, editar_fila, mes_actual,
+    obtener_resumen_cuenta, obtener_resumen_cuenta_desde,
+    obtener_ultimos, borrar_fila, editar_fila, mes_actual, ahora, LIMA,
 )
 import graficos
+import presupuestos
+import saldos
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
 TU_CHAT_ID = int(os.environ.get("TELEGRAM_CHAT_ID", "0"))
@@ -35,29 +36,6 @@ ALIAS_CUENTA = {"nacion": "BN", "nación": "BN"}
 METODO_POR_CUENTA = {"BCP": "Tarjeta débito", "BN": "Tarjeta débito", "Efectivo": "Efectivo"}
 # Palabras de enlace que se ignoran en una transferencia ("60 bn a bcp")
 CONECTORES = {"a", "al", "hacia", "->", "de", "desde", "para"}
-
-PRESUPUESTOS = {"bcp": 150.0, "bn": None, "efectivo": None}
-
-PRESUPUESTOS_FILE = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "presupuestos.json"
-)
-
-def cargar_presupuestos():
-    try:
-        with open(PRESUPUESTOS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        for k, v in data.items():
-            if k in PRESUPUESTOS:
-                PRESUPUESTOS[k] = v
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        logging.error("No se pudo cargar %s: %s", PRESUPUESTOS_FILE, e)
-
-def guardar_presupuestos():
-    data = {k: v for k, v in PRESUPUESTOS.items() if v}
-    with open(PRESUPUESTOS_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
 
 AYUDA = """
 *Comandos disponibles:*
@@ -80,6 +58,10 @@ Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con bo
 *Por cuenta:*
 /bcp · /bn · /efectivo — Resumen de la cuenta este mes
 /bcp DD/MM — Desde esa fecha
+
+*Saldos:*
+/saldos — Saldo estimado de cada cuenta
+/saldo bcp 8.30 — Le dices tu saldo real; la diferencia se registra como gastos no registrados (pagos sin correo)
 
 *Presupuesto (sobre gastos):*
 /presupuesto — Ver estado
@@ -151,11 +133,22 @@ def teclado_confirmar() -> InlineKeyboardMarkup:
         InlineKeyboardButton("Cancelar", callback_data="cancel"),
     ]])
 
-def teclado_acciones() -> InlineKeyboardMarkup:
+def teclado_acciones(fila, h) -> InlineKeyboardMarkup:
+    """Botones que actúan sobre ESE movimiento (fila + huella), no sobre 'el último'."""
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("Editar", callback_data="edit"),
-        InlineKeyboardButton("Borrar", callback_data="del"),
+        InlineKeyboardButton("Editar", callback_data=f"editrow:{fila}:{h}"),
+        InlineKeyboardButton("Borrar", callback_data=f"delrow:{fila}:{h}"),
     ]])
+
+def md(texto) -> str:
+    """Escapa los caracteres especiales de Markdown en texto del Sheet o del usuario
+    (p. ej. 'ANTHROPIC* CLAUDE SUB'), para que Telegram no rechace el mensaje."""
+    return re.sub(r"([_*`\[])", r"\\\1", str(texto))
+
+def _ref_fila(data: str):
+    """'delrow:131:ab12cd34' -> (131, 'ab12cd34'); formato antiguo 'delrow:131' -> (131, None)."""
+    partes = data.split(":")
+    return int(partes[1]), (partes[2] if len(partes) > 2 else None)
 
 # ── Utilidades ─────────────────────────────────────────────────────────────────
 
@@ -163,22 +156,9 @@ def es_autorizado(update: Update) -> bool:
     return update.effective_user.id == TU_CHAT_ID
 
 async def alerta_presupuesto(context, chat_id: int, cuenta_nombre: str):
-    key = CUENTA_KEY.get(cuenta_nombre.lower())
-    limite = PRESUPUESTOS.get(key) if key else None
-    if not limite:
-        return
-    gastado = obtener_total_gastado_cuenta_mes(cuenta_nombre)
-    porcentaje = (gastado / limite) * 100
-    if porcentaje >= 100:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"*Limite superado!*\n{cuenta_nombre}: S/ {gastado:.2f} / S/ {limite:.2f}\n"
-                 f"Llevas un {porcentaje:.0f}% del presupuesto mensual.", parse_mode="Markdown")
-    elif porcentaje >= 80:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=f"*Alerta de presupuesto*\n{cuenta_nombre}: S/ {gastado:.2f} / S/ {limite:.2f}\n"
-                 f"Llevas un {porcentaje:.0f}% del presupuesto mensual.", parse_mode="Markdown")
+    texto = presupuestos.revisar_alerta(cuenta_nombre)
+    if texto:
+        await context.bot.send_message(chat_id=chat_id, text=texto)
 
 # ── Handlers de consulta ────────────────────────────────────────────────────────
 
@@ -247,8 +227,7 @@ async def presupuesto(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         valor_str = context.args[1].lower().replace(",", ".")
         if valor_str in ("off", "0", "quitar", "ninguno", "sin"):
-            PRESUPUESTOS[key] = None
-            guardar_presupuestos()
+            presupuestos.fijar(key, None)
             await update.message.reply_text(f"{CUENTAS[key]}: presupuesto eliminado (sin limite).")
             return
         try:
@@ -258,22 +237,21 @@ async def presupuesto(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             await update.message.reply_text("Monto invalido. Ej: `/presupuesto bcp 200`", parse_mode="Markdown")
             return
-        PRESUPUESTOS[key] = valor
-        guardar_presupuestos()
+        presupuestos.fijar(key, valor)
         await update.message.reply_text(
             f"Presupuesto de *{CUENTAS[key]}* fijado en *S/ {valor:.2f}* al mes.", parse_mode="Markdown")
         return
 
     lineas = [f"*Presupuesto - {mes_actual()}* _(sobre gastos)_\n"]
     hay = False
-    for key, limite in PRESUPUESTOS.items():
-        if not limite:
+    for key in CUENTAS:
+        est = presupuestos.estado(key)
+        if not est:
             continue
         hay = True
         nombre = CUENTAS[key]
-        gastado = obtener_total_gastado_cuenta_mes(nombre)
+        gastado, limite, porcentaje = est
         restante = limite - gastado
-        porcentaje = (gastado / limite) * 100
         icono = "[!!]" if porcentaje >= 100 else "[!]" if porcentaje >= 80 else "[ok]"
         barra = max(0, min(10, int(porcentaje / 10)))
         barra_str = "#" * barra + "-" * (10 - barra)
@@ -285,6 +263,52 @@ async def presupuesto(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lineas.append("_Cambiar:_ `/presupuesto bcp 200` · `/presupuesto bcp off`")
     await update.message.reply_text("\n".join(lineas), parse_mode="Markdown")
 
+def resumen_fila(reg) -> str:
+    desc = (reg.get("Descripción", "") or "")[:24]
+    return (f"{reg.get('Fecha','')} {reg.get('Hora','')} · {reg.get('Tipo','')} · "
+            f"S/ {reg.get('Monto','?')} · {reg.get('Cuenta','')} · {desc}")
+
+async def ver_saldos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not es_autorizado(update): return
+    await update.message.reply_text(saldos.resumen(list(CUENTAS.values())), parse_mode="Markdown")
+
+async def saldo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/saldo <cuenta> <monto real>: fija el saldo inicial o cuadra contra lo registrado."""
+    if not es_autorizado(update): return
+    args = context.args or []
+    nombre = (CUENTAS.get(args[0].lower()) or ALIAS_CUENTA.get(args[0].lower())) if args else None
+    try:
+        real = float(args[1].replace(",", ".")) if len(args) > 1 else None
+    except ValueError:
+        real = None
+    if not nombre or real is None:
+        await update.message.reply_text(
+            "Uso: `/saldo bcp 8.30` (tu saldo real segun la app)\n"
+            f"Cuentas: {', '.join(CUENTAS.keys())}\nVer todos: /saldos", parse_mode="Markdown")
+        return
+    est = saldos.esperado(nombre)
+    if not est:
+        saldos.fijar_inicial(nombre, real)
+        await update.message.reply_text(
+            f"Saldo inicial de {nombre}: S/ {real:.2f} (desde ahora).\n"
+            "Desde aqui sumo y resto lo que se registre. Mira el estado con /saldos.")
+        return
+    esperado_, _, _ = est
+    dif = round(real - esperado_, 2)
+    if abs(dif) < 0.01:
+        await update.message.reply_text(f"{nombre} cuadra perfecto: S/ {real:.2f}.")
+        return
+    context.user_data["cuadre"] = {"cuenta": nombre, "real": real, "dif": dif}
+    que = "gastos no registrados" if dif < 0 else "ingreso no registrado"
+    await update.message.reply_text(
+        f"{nombre}\nSegun lo registrado: S/ {esperado_:.2f}\nTu saldo real: S/ {real:.2f}\n"
+        f"Diferencia: S/ {abs(dif):.2f} ({que})\n\n"
+        "Si hiciste una compra hace pocos minutos, espera a que llegue su correo antes de cuadrar.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(f"Registrar S/ {abs(dif):.2f} como {que}", callback_data="cuadre:ajuste")],
+            [InlineKeyboardButton("Solo actualizar el saldo (sin registrar)", callback_data="cuadre:reinicio")],
+            [BOTON_CANCELAR]]))
+
 async def ultimos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
     filas = obtener_ultimos(5)
@@ -293,36 +317,40 @@ async def ultimos(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     lineas = ["*Ultimos movimientos:*\n"]
     botones = []
-    for n, (fila, reg) in enumerate(filas, start=1):
-        tipo = reg.get("Tipo", "")
-        monto = reg.get("Monto", "?")
-        desc = (reg.get("Descripción", "") or "")[:20]
-        lineas.append(f"*{n}.* {reg.get('Fecha','')} · {tipo} · S/ {monto} · {reg.get('Cuenta','')} · _{desc}_")
+    for n, (fila, reg, h) in enumerate(filas, start=1):
+        lineas.append(f"*{n}.* {md(resumen_fila(reg))}")
         botones.append([
-            InlineKeyboardButton(f"Editar {n}", callback_data=f"editrow:{fila}"),
-            InlineKeyboardButton(f"Borrar {n}", callback_data=f"delrow:{fila}"),
+            InlineKeyboardButton(f"Editar {n}", callback_data=f"editrow:{fila}:{h}"),
+            InlineKeyboardButton(f"Borrar {n}", callback_data=f"delrow:{fila}:{h}"),
         ])
     await update.message.reply_text("\n".join(lineas), parse_mode="Markdown",
                                     reply_markup=InlineKeyboardMarkup(botones))
 
 async def editar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
-    fila = fila_ultimo()
-    if not fila:
+    ult = obtener_ultimos(1)
+    if not ult:
         await update.message.reply_text("No hay movimientos para editar.")
         return
-    context.user_data["editando_fila"] = fila
+    fila, reg, h = ult[0]
+    context.user_data["editando_fila"] = (fila, h)
     await update.message.reply_text(
-        "Enviame el movimiento corregido (ej: `25 bcp almuerzo`) y reemplazare el ultimo.\n"
-        "_O usa /ultimos para editar cualquiera._", parse_mode="Markdown")
+        f"Ultimo movimiento: {md(resumen_fila(reg))}\n\n"
+        "Enviame el movimiento corregido (ej: `25 bcp almuerzo`) y lo reemplazare.\n"
+        "_O usa /ultimos para editar otro._", parse_mode="Markdown")
 
 async def borrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not es_autorizado(update): return
-    ok, info = borrar_ultimo()
-    if ok:
-        await update.message.reply_text(f"Ultimo movimiento eliminado:\n_{info}_", parse_mode="Markdown")
-    else:
-        await update.message.reply_text(f"No se pudo eliminar: {info}")
+    ult = obtener_ultimos(1)
+    if not ult:
+        await update.message.reply_text("No hay movimientos registrados.")
+        return
+    fila, reg, h = ult[0]
+    await update.message.reply_text(
+        f"Borrar este movimiento?\n{resumen_fila(reg)}",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("Si, borrar", callback_data=f"delrow:{fila}:{h}"),
+            BOTON_CANCELAR]]))
 
 # ── Flujo de registro ───────────────────────────────────────────────────────────
 
@@ -352,7 +380,7 @@ async def pedir_o_finalizar(context, message, query):
 
     if p["tipo"] is None:
         desc = p["descripcion"] or "-"
-        await enviar(f"S/ {p['monto']:.2f}  ·  {desc}\n\nQue *tipo* de movimiento?",
+        await enviar(f"S/ {p['monto']:.2f}  ·  {md(desc)}\n\nQue *tipo* de movimiento?",
                      reply_markup=teclado_tipos(con_transferencia=not p.get("edit_row")),
                      parse_mode="Markdown")
         return
@@ -371,7 +399,7 @@ async def pedir_o_finalizar(context, message, query):
         texto = (
             f"*Confirmas registrar esta transferencia?*\n\n"
             f"{p['origen']} -> {p['destino']}\nMonto: S/ {p['monto']:.2f}\n"
-            f"Descripcion: {p['descripcion'] or '-'}\n\n"
+            f"Descripcion: {md(p['descripcion'] or '-')}\n\n"
             f"_Se guarda en 2 filas y no cuenta como gasto ni ingreso._")
         await enviar(texto, reply_markup=teclado_confirmar(), parse_mode="Markdown")
         return
@@ -387,7 +415,7 @@ async def pedir_o_finalizar(context, message, query):
     texto = (
         f"*Confirmas {accion} este movimiento?*\n\n"
         f"Tipo: {p['tipo']}\nCuenta: {p['cuenta']} ({metodo})\n"
-        f"Monto: S/ {p['monto']:.2f}\nDescripcion: {descripcion}")
+        f"Monto: S/ {p['monto']:.2f}\nDescripcion: {md(descripcion)}")
     await enviar(texto, reply_markup=teclado_confirmar(), parse_mode="Markdown")
 
 async def finalizar_registro(context, message, query):
@@ -400,13 +428,13 @@ async def finalizar_registro(context, message, query):
     edit_row = p.get("edit_row")
 
     if tipo == TRANSFERENCIA and not edit_row:
-        fecha = datetime.now().strftime("%d/%m/%Y")
-        hora = datetime.now().strftime("%H:%M")
+        fecha = ahora().strftime("%d/%m/%Y")
+        hora = ahora().strftime("%H:%M")
         ok = registrar_transferencia(fecha, hora, p["origen"], p["destino"], monto, p["descripcion"])
         texto = (f"Transferencia registrada\n{p['origen']} -> {p['destino']}\n"
                  f"Monto: S/ {monto:.2f}" if ok
                  else "Error al guardar. Revisa la conexion con Google Sheets.")
-        markup = teclado_acciones() if ok else None
+        markup = teclado_acciones(ok[0] or 0, ok[1]) if ok else None
         if query:
             await query.edit_message_text(texto, reply_markup=markup)
         else:
@@ -415,13 +443,13 @@ async def finalizar_registro(context, message, query):
 
     error = "Error al guardar. Revisa la conexion con Google Sheets."
     if edit_row:
-        ok, info_edit = editar_fila(edit_row, tipo, cuenta, metodo, monto, descripcion)
+        ok, info_edit = editar_fila(edit_row[0], edit_row[1], tipo, cuenta, metodo, monto, descripcion)
         if not ok and info_edit:
             error = f"No se pudo editar: {info_edit}"
         verbo = "editado"
     else:
-        fecha = datetime.now().strftime("%d/%m/%Y")
-        hora = datetime.now().strftime("%H:%M")
+        fecha = ahora().strftime("%d/%m/%Y")
+        hora = ahora().strftime("%H:%M")
         ok = registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion)
         verbo = "registrado"
 
@@ -429,7 +457,7 @@ async def finalizar_registro(context, message, query):
         texto = (f"Movimiento {verbo}\n"
                  f"Tipo: {tipo}\nCuenta: {cuenta} ({metodo})\n"
                  f"Monto: S/ {monto:.2f}\nDescripcion: {descripcion}")
-        markup = None if edit_row else teclado_acciones()
+        markup = None if edit_row else teclado_acciones(ok[0] or 0, ok[1])
     else:
         texto = error
         markup = None
@@ -455,6 +483,7 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "cancel":
         context.user_data.pop("pending", None)
         context.user_data.pop("editando_fila", None)
+        context.user_data.pop("cuadre", None)
         await query.edit_message_text("Operacion cancelada.")
         return
 
@@ -465,30 +494,40 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await finalizar_registro(context, query.message, query)
         return
 
-    if data == "del":
-        ok, info = borrar_ultimo()
+    if data.startswith("cuadre:"):
+        c = context.user_data.pop("cuadre", None)
+        if not c:
+            await query.edit_message_text("Esta operacion expiro. Vuelve a enviar /saldo.")
+            return
+        if data == "cuadre:reinicio":
+            saldos.fijar_inicial(c["cuenta"], c["real"])
+            await query.edit_message_text(f"Saldo de {c['cuenta']} actualizado a S/ {c['real']:.2f} (sin registrar diferencia).")
+            return
+        ref = saldos.registrar_ajuste(c["cuenta"], c["dif"])
+        if not ref:
+            await query.edit_message_text("Error al guardar. Revisa la conexion con Google Sheets.")
+            return
+        que = "Gastos no registrados" if c["dif"] < 0 else "Ingreso no registrado"
         await query.edit_message_text(
-            f"Ultimo movimiento eliminado:\n_{info}_" if ok else f"No se pudo eliminar: {info}",
-            parse_mode="Markdown")
+            f"Registrado: {que} S/ {abs(c['dif']):.2f} en {c['cuenta']}.\n"
+            f"Saldo de {c['cuenta']}: S/ {c['real']:.2f}",
+            reply_markup=teclado_acciones(ref[0] or 0, ref[1]))
+        if c["dif"] < 0:
+            await alerta_presupuesto(context, query.message.chat_id, c["cuenta"])
         return
 
-    if data == "edit":
-        fila = fila_ultimo()
-        if fila:
-            context.user_data["editando_fila"] = fila
-        await query.edit_message_text(
-            "Enviame el movimiento corregido (ej: `25 bcp almuerzo`) y reemplazare el ultimo.",
-            parse_mode="Markdown")
+    if data in ("del", "edit"):
+        # Botones de mensajes antiguos: actuaban sobre "el último" y podían tocar otra fila
+        await query.edit_message_text("Este boton es de una version anterior. Usa /ultimos para editar o borrar.")
         return
 
     if data.startswith("delrow:"):
-        ok, info = borrar_fila(int(data.split(":", 1)[1]))
-        await query.edit_message_text(
-            f"Movimiento eliminado:\n_{info}_" if ok else f"{info}", parse_mode="Markdown")
+        ok, info = borrar_fila(*_ref_fila(data))
+        await query.edit_message_text(f"Movimiento eliminado:\n{info}" if ok else info)
         return
 
     if data.startswith("editrow:"):
-        context.user_data["editando_fila"] = int(data.split(":", 1)[1])
+        context.user_data["editando_fila"] = _ref_fila(data)
         await query.edit_message_text(
             "Enviame el movimiento corregido (ej: `25 bcp almuerzo con papas`) y reemplazare ese registro.",
             parse_mode="Markdown")
@@ -536,6 +575,8 @@ async def post_init(app: Application):
         BotCommand("bcp", "Resumen BCP este mes"),
         BotCommand("bn", "Resumen Banco de la Nación este mes"),
         BotCommand("efectivo", "Resumen efectivo este mes"),
+        BotCommand("saldos", "Saldo estimado de cada cuenta"),
+        BotCommand("saldo", "Cuadrar saldo real: /saldo bcp 8.30"),
         BotCommand("presupuesto", "Ver / fijar presupuesto"),
         BotCommand("ultimos", "Últimos movimientos (editar/borrar)"),
         BotCommand("editar", "Editar el último movimiento"),
@@ -544,7 +585,6 @@ async def post_init(app: Application):
     ])
 
 def main():
-    cargar_presupuestos()
     app = Application.builder().token(TOKEN).post_init(post_init).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -556,6 +596,8 @@ def main():
     app.add_handler(CommandHandler("bcp", cuenta_handler))
     app.add_handler(CommandHandler("bn", cuenta_handler))
     app.add_handler(CommandHandler("efectivo", cuenta_handler))
+    app.add_handler(CommandHandler("saldos", ver_saldos))
+    app.add_handler(CommandHandler("saldo", saldo))
     app.add_handler(CommandHandler("presupuesto", presupuesto))
     app.add_handler(CommandHandler("ultimos", ultimos))
     app.add_handler(CommandHandler("editar", editar))
@@ -564,10 +606,11 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, registrar))
     app.add_error_handler(on_error)
 
+    # Domingo 8pm hora de Lima. En PTB v20 los días van 0=domingo ... 6=sábado.
     app.job_queue.run_daily(
         resumen_automatico,
-        time=datetime.strptime("01:00", "%H:%M").time(),  # 8pm Perú = 1am UTC
-        days=(6,),
+        time=dtime(20, 0, tzinfo=LIMA),
+        days=(0,),
     )
 
     print("Bot corriendo...")

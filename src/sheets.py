@@ -1,8 +1,9 @@
 import os
 import re
+import hashlib
 import json
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -20,6 +21,13 @@ ENCABEZADOS = [
     "Monto", "Descripción", "Observaciones", "Mes", "Año",
 ]
 
+# Hora de Perú (UTC-5, sin horario de verano). La VM corre en UTC, así que nunca usar ahora() a secas.
+LIMA = timezone(timedelta(hours=-5), "America/Lima")
+
+def ahora() -> datetime:
+    """Fecha y hora actual de Lima (naive, para comparar con fechas leídas del Sheet)."""
+    return datetime.now(LIMA).replace(tzinfo=None)
+
 MESES_ES = {
     1: "Enero", 2: "Febrero", 3: "Marzo", 4: "Abril", 5: "Mayo", 6: "Junio",
     7: "Julio", 8: "Agosto", 9: "Septiembre", 10: "Octubre", 11: "Noviembre", 12: "Diciembre",
@@ -27,7 +35,7 @@ MESES_ES = {
 
 def mes_actual(dt=None) -> str:
     """Devuelve el mes en formato fijo 'Mayo 2026', igual en cualquier sistema."""
-    dt = dt or datetime.now()
+    dt = dt or ahora()
     return f"{MESES_ES[dt.month]} {dt.year}"
 
 def _con_reintentos(operacion, intentos=3, espera=1.0):
@@ -49,36 +57,69 @@ def get_sheet():
     client = gspread.authorize(creds)
     return client.open_by_key(SPREADSHEET_ID).worksheet(HOJA_NOMBRE)
 
+# ── Identificación de filas ───────────────────────────────────────────────────
+# Las filas se identifican por su número + una "huella" de sus columnas de texto
+# (Fecha, Hora, Tipo, Cuenta, Método, Descripción, Observaciones). Así, si entre
+# medio se agregó o borró otra fila, nunca se borra/edita la equivocada.
+# (Monto no entra: el Sheet lo devuelve con otro formato, p. ej. 15.0 -> "15".)
+
+_COLS_HUELLA = (0, 1, 2, 3, 4, 6, 7)
+
+def huella(valores) -> str:
+    v = [str(valores[i]) if i < len(valores) else "" for i in _COLS_HUELLA]
+    return hashlib.md5("|".join(v).encode("utf-8")).hexdigest()[:8]
+
+def _localizar(todos, fila, h):
+    """Número de fila real del movimiento (fila, huella), o None si ya no existe."""
+    if h is None:
+        return fila if 2 <= fila <= len(todos) else None
+    if 2 <= fila <= len(todos) and huella(todos[fila - 1]) == h:
+        return fila
+    for i in range(len(todos), 1, -1):
+        if huella(todos[i - 1]) == h:
+            return i
+    return None
+
+def _fila_de_respuesta(resp):
+    """'Movimientos!A131:J132' -> 131"""
+    try:
+        m = re.search(r"![A-Z]+(\d+)", resp["updates"]["updatedRange"])
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
 # ── Escritura ───────────────────────────────────────────────────────────────
 
-def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="", dt=None) -> bool:
+def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="", dt=None):
     """Columnas: Fecha|Hora|Tipo|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año
-    dt: fecha del movimiento para calcular Mes/Año (por defecto, ahora)."""
+    dt: fecha del movimiento para calcular Mes/Año (por defecto, ahora).
+    Devuelve (fila, huella) si se guardó, o None si falló."""
     try:
         sheet = _con_reintentos(get_sheet)
-        base = dt or datetime.now()
+        base = dt or ahora()
         fila = [fecha, hora, tipo, cuenta, metodo, monto, descripcion,
                 observaciones, mes_actual(base), base.year]
-        sheet.append_row(fila, value_input_option="RAW")
-        return True
+        resp = sheet.append_row(fila, value_input_option="RAW")
+        return (_fila_de_respuesta(resp), huella(fila))
     except Exception as e:
         print(f"Error al registrar: {e}")
-        return False
+        return None
 
 TIPO_TRANSFERENCIA = "Transferencia"
 
 def ref_transferencia() -> str:
     """Identificador único que une las 2 filas de una transferencia (va en Observaciones)."""
-    return "Ref T" + datetime.now().strftime("%Y%m%d%H%M%S%f")
+    return "Ref T" + ahora().strftime("%Y%m%d%H%M%S%f")
 
 def registrar_transferencia(fecha, hora, origen, destino, monto, descripcion="",
                             metodo="Transferencia", observaciones="", dt=None, ref=None) -> bool:
     """Registra una transferencia entre cuentas propias como 2 filas:
     salida (monto negativo) en la cuenta origen y entrada (monto positivo) en la destino.
-    No cuenta como ingreso ni gasto; ambas filas comparten la misma 'Ref' para borrarlas juntas."""
+    No cuenta como ingreso ni gasto; ambas filas comparten la misma 'Ref' para borrarlas juntas.
+    Devuelve (fila, huella) de la fila de salida si se guardó, o None si falló."""
     try:
         sheet = _con_reintentos(get_sheet)
-        base = dt or datetime.now()
+        base = dt or ahora()
         ref = ref or ref_transferencia()
         obs = f"{observaciones} · {ref}" if observaciones else ref
         monto = abs(float(monto))
@@ -89,11 +130,11 @@ def registrar_transferencia(fecha, hora, origen, destino, monto, descripcion="",
             [fecha, hora, TIPO_TRANSFERENCIA, destino, metodo, monto,
              descripcion or f"Transferencia desde {origen}", obs, mes, anio],
         ]
-        sheet.append_rows(filas, value_input_option="RAW")
-        return True
+        resp = sheet.append_rows(filas, value_input_option="RAW")
+        return (_fila_de_respuesta(resp), huella(filas[0]))
     except Exception as e:
         print(f"Error al registrar transferencia: {e}")
-        return False
+        return None
 
 def _ref_de(observaciones: str):
     m = re.search(r"Ref T\d{14,20}", str(observaciones or ""))
@@ -201,7 +242,7 @@ def _formatear_periodo(movs, titulo, por_cuenta=False) -> str:
 
 def obtener_resumen_dia() -> str:
     try:
-        hoy = datetime.now().strftime("%d/%m/%Y")
+        hoy = ahora().strftime("%d/%m/%Y")
         movs = [r for r in obtener_todos() if str(r.get("Fecha", "")).strip() == hoy]
         return _formatear_periodo(movs, f"Hoy {hoy}")
     except Exception as e:
@@ -210,7 +251,7 @@ def obtener_resumen_dia() -> str:
 
 def obtener_resumen_semana() -> str:
     try:
-        hoy = datetime.now()
+        hoy = ahora()
         hace7 = hoy - timedelta(days=7)
         movs = []
         for r in obtener_todos():
@@ -236,9 +277,9 @@ def obtener_resumen_cuenta(cuenta: str) -> str:
 
 def obtener_resumen_cuenta_desde(cuenta: str, fecha_desde_str: str) -> str:
     try:
-        anio = datetime.now().year
+        anio = ahora().year
         desde = datetime.strptime(f"{fecha_desde_str}/{anio}", "%d/%m/%Y")
-        hoy = datetime.now()
+        hoy = ahora()
         movs = []
         for r in obtener_todos():
             if str(r.get("Cuenta", "")).strip().lower() != cuenta.lower():
@@ -265,7 +306,7 @@ def obtener_total_gastado_cuenta_mes(cuenta: str) -> float:
 # ── Edición / borrado por fila ─────────────────────────────────────────────────
 
 def obtener_ultimos(n=5):
-    """Últimos n movimientos como lista de (fila_en_sheet, registro_dict), del más reciente al más antiguo."""
+    """Últimos n movimientos como lista de (fila_en_sheet, registro_dict, huella), del más reciente al más antiguo."""
     try:
         sheet = _con_reintentos(get_sheet)
         todos = _con_reintentos(lambda: sheet.get_all_values())
@@ -274,7 +315,7 @@ def obtener_ultimos(n=5):
         enc = todos[0]
         res = []
         for fila in range(len(todos), 1, -1):
-            res.append((fila, dict(zip(enc, todos[fila - 1]))))
+            res.append((fila, dict(zip(enc, todos[fila - 1])), huella(todos[fila - 1])))
             if len(res) >= n:
                 break
         return res
@@ -290,11 +331,13 @@ def fila_ultimo():
     except Exception:
         return None
 
-def borrar_fila(fila: int) -> tuple:
+def borrar_fila(fila: int, h=None) -> tuple:
+    """Borra el movimiento (fila, huella). Si es transferencia, borra también su fila pareja."""
     try:
         sheet = _con_reintentos(get_sheet)
         todos = _con_reintentos(lambda: sheet.get_all_values())
-        if fila < 2 or fila > len(todos):
+        fila = _localizar(todos, fila, h)
+        if not fila:
             return False, "Ese movimiento ya no existe."
         info = " | ".join(str(v) for v in todos[fila - 1][:7])
         filas = [fila]
@@ -319,12 +362,14 @@ def borrar_ultimo() -> tuple:
         return False, "No hay movimientos registrados."
     return borrar_fila(fila)
 
-def editar_fila(fila: int, tipo, cuenta, metodo, monto, descripcion, observaciones="") -> tuple:
-    """Edita una fila conservando su Fecha y Hora; recalcula Mes y Año según la fecha."""
+def editar_fila(fila: int, h, tipo, cuenta, metodo, monto, descripcion, observaciones=None) -> tuple:
+    """Edita el movimiento (fila, huella) conservando Fecha, Hora y (si no se pasan) Observaciones;
+    recalcula Mes y Año según la fecha."""
     try:
         sheet = _con_reintentos(get_sheet)
         todos = _con_reintentos(lambda: sheet.get_all_values())
-        if fila < 2 or fila > len(todos):
+        fila = _localizar(todos, fila, h)
+        if not fila:
             return False, "Ese movimiento ya no existe."
         actual = dict(zip(todos[0], todos[fila - 1]))
         if TIPO_TRANSFERENCIA.lower() in (str(actual.get("Tipo", "")).strip().lower(), str(tipo).lower()):
@@ -335,7 +380,9 @@ def editar_fila(fila: int, tipo, cuenta, metodo, monto, descripcion, observacion
             dt = datetime.strptime(fecha, "%d/%m/%Y")
             mes, anio = mes_actual(dt), dt.year
         except Exception:
-            mes, anio = mes_actual(), datetime.now().year
+            mes, anio = mes_actual(), ahora().year
+        if observaciones is None:
+            observaciones = actual.get("Observaciones", "")
         nuevos = [fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones, mes, anio]
         _con_reintentos(lambda: sheet.update(
             range_name=f"A{fila}:J{fila}", values=[nuevos], value_input_option="RAW"))
