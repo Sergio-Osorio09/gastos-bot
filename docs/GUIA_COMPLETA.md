@@ -110,14 +110,17 @@ Para que el bot **escriba** en tu hoja necesita una identidad de máquina: un **
 1. Crea una hoja en **Google Sheets**.
 2. En la URL está el **ID** de la hoja: `https://docs.google.com/spreadsheets/d/<ID_DE_TU_GOOGLE_SHEET>/edit`. Guárdalo → será `SPREADSHEET_ID`.
 3. **Comparte** la hoja (botón "Compartir") con el `client_email` del service account, con permiso de **Editor**. *(Sin esto, el bot no puede escribir → error `APIError 403`.)*
-4. Renombra la pestaña a **`Movimientos`** y pon estos encabezados en la fila 1 (columnas A–J):
+4. Renombra la pestaña a **`Movimientos`** y pon estos encabezados en la fila 1 (columnas A–M):
 
-   | A | B | C | D | E | F | G | H | I | J |
-   |---|---|---|---|---|---|---|---|---|---|
-   | Fecha | Hora | Tipo | Cuenta | Método de pago | Monto | Descripción | Observaciones | Mes | Año |
+   | A | B | C | D | E | F | G | H | I | J | K | L | M |
+   |---|---|---|---|---|---|---|---|---|---|---|---|---|
+   | Fecha | Hora | Tipo | Cuenta | Método de pago | Monto | Descripción | Observaciones | Mes | Año | Origen | Op banco | Ref |
+
+   - **Fecha:** selecciona la columna A → Formato → Número → Formato personalizado → `dd/mm/aaaa`. El bot guarda fechas reales.
+   - **Origen / Op banco / Ref:** los llena el bot (de dónde vino el movimiento, número de operación del banco y el código que une las 2 filas de una transferencia). **Observaciones** queda para tus notas.
 
    - **Tipo:** `Ingreso`, `Gasto` o `Ahorro`.
-   - **Cuenta:** `BCP` o `Efectivo`.
+   - **Cuenta:** `BCP`, `BN` o `Efectivo`.
    - **Mes:** texto tipo `Julio 2026` (mes + año, para no mezclar años).
    - **Año:** número (para segmentar por año con filtros/tablas dinámicas en el propio Sheet).
 

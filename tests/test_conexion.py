@@ -16,11 +16,11 @@ aperturas = []
 falla_lectura = [0]
 class Hoja:
     def __init__(self): aperturas.append(self)
-    def get_all_records(self):
+    def get_all_values(self):
         if falla_lectura[0]:
             falla_lectura[0] -= 1
             raise ConnectionError("conexion reiniciada")
-        return [dict(zip(EN_GOOGLE[0], r)) for r in EN_GOOGLE[1:]]
+        return [[str(x) for x in r] for r in EN_GOOGLE]
 class Libro:
     def worksheet(self, nombre): return Hoja()
 class Cliente:

@@ -19,7 +19,6 @@ import sheets
 
 ARCHIVO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ingresos_fijos.json")
 METODO = "Deposito"
-OBS = "Ingreso fijo"
 ANTES = 5  # días antes del día de pago en que un ingreso ya cuenta para ese mes (pagos adelantados)
 
 def _norm(s) -> str:
@@ -144,7 +143,8 @@ def registrar(clave, key, monto=None):
     monto = round(float(monto if monto is not None else fijo["monto"]), 2)
     ahora = sheets.ahora()
     ref = sheets.registrar_movimiento(ahora.strftime("%d/%m/%Y"), ahora.strftime("%H:%M"), "Ingreso",
-                                      fijo["cuenta"], METODO, monto, fijo["nombre"], OBS)
+                                      fijo["cuenta"], METODO, monto, fijo["nombre"],
+                                      fuente=sheets.FUENTE_INGRESO)
     if ref:
         marcar(clave, key, "registrado")
     return ref, fijo, monto

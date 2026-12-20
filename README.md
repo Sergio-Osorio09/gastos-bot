@@ -9,7 +9,7 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 ## Características
 
 - **Registro en lenguaje natural** — envías `30 pollo a la brasa` y el bot te guía con botones para completar Tipo, Cuenta y Confirmación.
-- **Tipos de movimiento:** Gasto, Ingreso, Ahorro y **Transferencia** entre cuentas propias (`60 bn a bcp`). Una transferencia se guarda en 2 filas (salida negativa en el origen, entrada positiva en el destino, con la misma `Ref` en Observaciones) y no cuenta como gasto ni ingreso.
+- **Tipos de movimiento:** Gasto, Ingreso, Ahorro y **Transferencia** entre cuentas propias (`60 bn a bcp`). Una transferencia se guarda en 2 filas (salida negativa en el origen, entrada positiva en el destino, con la misma `Ref`) y no cuenta como gasto ni ingreso.
 - **Cuentas:** BCP (débito / Yape), BN — Banco de la Nación (débito, donde llega el sueldo) y Efectivo.
 - **Auto-registro por correo** (`src/email_watcher.py`, servicio aparte): consumos BCP, yapeos (`notificaciones@yape.pe`), compras con tarjeta BN y transferencias desde la App BN. Una transferencia BN a tu propio Yape se registra como Transferencia BN -> BCP (requiere `MI_CELULAR` / `TITULAR_NOMBRE` en `.env`). Importar correos pasados: `python src/email_watcher.py --desde 2026-12-01` (simulación) y luego con `--aplicar`.
 - **Correos reconocidos además:** recargas de la tarjeta del Corredor y pagos de servicio por Yape, Yape Promos, yapeos recibidos (Ingreso BCP; los que te envías tú desde el BN se ignoran para no duplicar la transferencia), devoluciones BCP (Gasto negativo), pagos de servicio BCP y Pago QR del BN.
@@ -89,11 +89,16 @@ GOOGLE_CREDENTIALS_JSON={"type":"service_account", ... }
 
 ### La hoja de Google Sheets
 
-El bot escribe en una pestaña llamada **`Movimientos`** con estos 10 encabezados (columnas A–J):
+El bot escribe en una pestaña llamada **`Movimientos`** con estos 13 encabezados (columnas A–M):
 
 ```
-Fecha | Hora | Tipo | Cuenta | Método de pago | Monto | Descripción | Observaciones | Mes | Año
+Fecha | Hora | Tipo | Cuenta | Método de pago | Monto | Descripción | Observaciones | Mes | Año | Origen | Op banco | Ref
 ```
+
+- **Fecha** es una fecha real (formato `dd/mm/aaaa` en la columna): se puede ordenar, filtrar por rango y usar en tablas dinámicas.
+- **Observaciones** es para tus notas; el bot no depende de lo que diga.
+- **Origen** (`Correo`, `Manual`, `Atajo`, `Cuadre`, `Ingreso fijo`), **Op banco** (número de operación, evita duplicados) y **Ref** (une las 2 filas de una transferencia) los llena el bot: no los edites a mano.
+- Hojas creadas con el formato anterior (10 columnas, fecha como texto) se convierten una sola vez con `python src/migracion.py` (simulacro) y `--aplicar`, con el bot y el lector detenidos; antes de escribir copia la pestaña como respaldo.
 
 > Para crear el bot, la hoja y la service account desde cero, sigue [`GUIA.md`](GUIA.md).
 

@@ -12,17 +12,7 @@ def check(cond, msg):
     print(("OK   " if cond else "FAIL ") + msg)
     fallos += 0 if cond else 1
 
-class FakeSheet:
-    def __init__(self): self.rows = [sheets.ENCABEZADOS[:]]
-    def _fmt(self, x): return str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
-    def append_row(self, fila, value_input_option=None):
-        self.rows.append([self._fmt(x) for x in fila]); n = len(self.rows)
-        return {"updates": {"updatedRange": f"Movimientos!A{n}:J{n}"}}
-    def get_all_values(self): return [r[:] for r in self.rows]
-    def get_all_records(self):
-        return [dict(zip(self.rows[0], [float(v) if k == "Monto" else v for k, v in zip(self.rows[0], r)]))
-                for r in self.rows[1:]]
-    def delete_rows(self, i): del self.rows[i - 1]
+from sheet_falso import SheetFalso as FakeSheet
 fake = FakeSheet(); sheets.get_sheet = lambda: fake
 tmp = tempfile.mkdtemp()
 atajos.ARCHIVO = os.path.join(tmp, "at.json"); saldos.ARCHIVO = os.path.join(tmp, "s.json")
@@ -88,7 +78,7 @@ def tocar(data, ctx):
 ctx = Ctx(b=FakeBot())
 q = tocar("at:pasaje", ctx)
 r = fake.rows[-1]
-check(r[:8] == ["21/12/2026", "08:15", "Gasto", "BCP", "Yape", "1.5", "Pasaje", "Atajo"], f"Toque registra el gasto ({r[:8]})")
+check(r[:8] + r[10:] == ["21/12/2026", "08:15", "Gasto", "BCP", "Yape", "1.5", "Pasaje", "", "Atajo", "", ""], f"Toque registra el gasto ({r})")
 t, kw = q.message.respuestas[-1]
 check(q.toast == "Registrando..." and t == "Registrado: Pasaje S/ 1.50 (BCP, Yape)", "Responde con mensaje nuevo (el tablero queda intacto)")
 check(datos(kw["reply_markup"]) == [f"editrow:2:{sheets.huella(fake.rows[1])}", f"delrow:2:{sheets.huella(fake.rows[1])}"],

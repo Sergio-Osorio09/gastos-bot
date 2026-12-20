@@ -106,4 +106,4 @@ def registrar_ajuste(cuenta: str, diferencia: float):
         tipo, desc = "Ingreso", "Ingreso no registrado (cuadre)"
     return sheets.registrar_movimiento(
         ahora.strftime("%d/%m/%Y"), ahora.strftime("%H:%M"), tipo, cuenta, METODO_AJUSTE,
-        round(abs(diferencia), 2), desc, "Ajuste de saldo")
+        round(abs(diferencia), 2), desc, fuente=sheets.FUENTE_CUADRE)

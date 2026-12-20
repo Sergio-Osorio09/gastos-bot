@@ -12,16 +12,7 @@ def check(cond, msg):
     print(("OK   " if cond else "FAIL ") + msg)
     fallos += 0 if cond else 1
 
-class FakeSheet:
-    def __init__(self): self.rows = [sheets.ENCABEZADOS[:]]
-    def _fmt(self, x): return str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
-    def append_row(self, fila, value_input_option=None):
-        self.rows.append([self._fmt(x) for x in fila]); n = len(self.rows)
-        return {"updates": {"updatedRange": f"Movimientos!A{n}:J{n}"}}
-    def get_all_values(self): return [r[:] for r in self.rows]
-    def get_all_records(self):
-        return [dict(zip(self.rows[0], [float(v) if k == "Monto" else v for k, v in zip(self.rows[0], r)]))
-                for r in self.rows[1:]]
+from sheet_falso import SheetFalso as FakeSheet
 fake = FakeSheet(); sheets.get_sheet = lambda: fake
 tmp = tempfile.mkdtemp()
 ingresos.ARCHIVO = os.path.join(tmp, "i.json"); saldos.ARCHIVO = os.path.join(tmp, "s.json")
@@ -75,8 +66,8 @@ check("manana" in q.texto and ingresos.pendientes(), "'Aun no' deja el ingreso p
 saldos.fijar_inicial("BN", 50.00, datetime(2026, 12, 20, 12, 45))
 q = click("ing:ok:subvencion:2027-01", ctx)
 r = fake.rows[-1]
-check(r[2:8] == ["Ingreso", "BN", "Deposito", "1000", "Subvención prácticas", "Ingreso fijo"] and r[0] == "01/01/2027",
-      f"'Llegó' registra Ingreso BN S/ 1,000 ({r[2:8]})")
+check(r[2:8] + [r[10]] == ["Ingreso", "BN", "Deposito", "1000", "Subvención prácticas", "", "Ingreso fijo"] and r[0] == "01/01/2027",
+      f"'Llegó' registra Ingreso BN S/ 1,000 ({r})")
 check("Saldo estimado de BN: S/ 1050.00" in q.texto, "Muestra el nuevo saldo estimado del BN")
 check(ingresos.pendientes() == [], "Ya no vuelve a preguntar este mes")
 ctx = Ctx(); asyncio.run(bot.recordar_ingresos(ctx))

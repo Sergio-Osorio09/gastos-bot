@@ -80,21 +80,7 @@ check(ew._mismo_titular("Juan Perez") and not ew._mismo_titular("Juan Ramirez") 
       "Reconoce al titular por nombre corto")
 
 # ── Sheet falso ──
-class FakeSheet:
-    def __init__(self): self.rows = [sheets.ENCABEZADOS[:]]
-    def _fmt(self, x): return str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
-    def append_row(self, fila, value_input_option=None):
-        self.rows.append([self._fmt(x) for x in fila]); n = len(self.rows)
-        return {"updates": {"updatedRange": f"Movimientos!A{n}:J{n}"}}
-    def append_rows(self, filas, value_input_option=None):
-        n0 = len(self.rows) + 1
-        for f in filas: self.rows.append([self._fmt(x) for x in f])
-        return {"updates": {"updatedRange": f"Movimientos!A{n0}:J{len(self.rows)}"}}
-    def get_all_values(self): return [r[:] for r in self.rows]
-    def get_all_records(self):
-        return [dict(zip(self.rows[0], [float(v) if k == "Monto" else v for k, v in zip(self.rows[0], r)]))
-                for r in self.rows[1:]]
-    def delete_rows(self, i): del self.rows[i - 1]
+from sheet_falso import SheetFalso as FakeSheet
 fake = FakeSheet(); sheets.get_sheet = lambda: fake
 tmp = tempfile.mkdtemp()
 saldos.ARCHIVO = os.path.join(tmp, "saldos.json")

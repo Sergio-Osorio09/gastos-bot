@@ -11,26 +11,7 @@ def check(cond, msg):
     print(("OK   " if cond else "FAIL ") + msg)
     fallos += 0 if cond else 1
 
-class FakeSheet:
-    def __init__(self): self.rows = [sheets.ENCABEZADOS[:]]
-    def _fmt(self, x): return str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
-    def append_row(self, fila, value_input_option=None):
-        self.rows.append([self._fmt(x) for x in fila]); n = len(self.rows)
-        return {"updates": {"updatedRange": f"Movimientos!A{n}:J{n}"}}
-    def append_rows(self, filas, value_input_option=None):
-        n0 = len(self.rows) + 1
-        for f in filas: self.rows.append([self._fmt(x) for x in f])
-        return {"updates": {"updatedRange": f"Movimientos!A{n0}:J{len(self.rows)}"}}
-    def get_all_values(self): return [r[:] for r in self.rows]
-    def get_all_records(self):
-        return [dict(zip(self.rows[0], [float(v) if k == "Monto" else v for k, v in zip(self.rows[0], r)]))
-                for r in self.rows[1:]]
-    def delete_rows(self, i): del self.rows[i - 1]
-    def update(self, range_name, values, value_input_option=None):
-        ini = range_name.split(":")[0]
-        col, fila = ord(ini[0]) - ord("A"), int(ini[1:])
-        for j, v in enumerate(values[0]):
-            self.rows[fila - 1][col + j] = self._fmt(v)
+from sheet_falso import SheetFalso as FakeSheet
 fake = FakeSheet(); sheets.get_sheet = lambda: fake
 tmp = tempfile.mkdtemp()
 presupuestos.ARCHIVO = os.path.join(tmp, "p.json"); presupuestos.ESTADO_ALERTAS = os.path.join(tmp, "a.json")
@@ -83,7 +64,7 @@ check(q2.texto == texto_notif and len(cbs(q2.markup)) == 3, "Volver restaura la 
 q3 = click(cbs(click(datas[1], msg, ctx).markup)[0], msg, ctx)  # -> BN
 tipos = [(r[2], r[3], r[5]) for r in fake.rows[1:]]
 check(tipos == [("Transferencia", "BCP", "-400"), ("Transferencia", "BN", "400")], f"Gasto convertido en transferencia BCP -> BN {tipos}")
-check(all("Op 1" in r[7] for r in fake.rows[1:]) and ew._ya_en_sheet(res, fake.get_all_records()),
+check(all(r[10:12] == ["Correo", "1"] for r in fake.rows[1:]) and ew._ya_en_sheet(res, fake.get_all_records()),
       "Conserva 'Op' (anti-duplicados sigue funcionando)")
 check("Convertido en transferencia BCP -> BN" in q3.texto and [b.text for f in q3.markup.inline_keyboard for b in f] == ["Borrar"],
       "Mensaje actualizado con botón Borrar de la transferencia")
@@ -91,13 +72,13 @@ q4 = click(cbs(q3.markup)[0], msg, ctx)
 check(len(fake.rows) == 1 and q4.texto.endswith("» Borrado."), "Borrar desde la notificación elimina las 2 filas")
 
 # ── 3. Ingreso convertido: vino desde otra cuenta propia ──
-r = sheets.registrar_movimiento("20/12/2026", "13:00", "Ingreso", "BCP", "Yape", 30.0, "Yapeo de Juan O.", "Auto-email")
+r = sheets.registrar_movimiento("20/12/2026", "13:00", "Ingreso", "BCP", "Yape", 30.0, "Yapeo de Juan O.", fuente=sheets.FUENTE_CORREO)
 ok, m, ref = sheets.convertir_en_transferencia(r[0], r[1], "BN")
 check(ok and m == "BN -> BCP" and [x[3] for x in fake.rows[1:]] == ["BN", "BCP"], "Ingreso -> transferencia desde BN")
 fake.rows = [sheets.ENCABEZADOS[:]]
 
 # ── 4. Cambiar descripción ──
-r = sheets.registrar_movimiento("20/12/2026", "14:00", "Gasto", "BCP", "Yape", 2.5, "Yape a Juan P.", "Auto-email · Op 5")
+r = sheets.registrar_movimiento("20/12/2026", "14:00", "Gasto", "BCP", "Yape", 2.5, "Yape a Juan P.", fuente=sheets.FUENTE_CORREO, op="5")
 ctx = Ctx(); msg = Msg("Registrado automaticamente: Gasto S/ 2.50: Yape a Juan P. (BCP, Yape)")
 datas = [d for f in notif.botones(r[0], r[1], "Gasto") for _, d in f]
 click(datas[2], msg, ctx)
@@ -108,7 +89,7 @@ class Upd:
         self.message = Msg(text); self.effective_user = type("U", (), {"id": bot.TU_CHAT_ID})()
 u = Upd("Pasaje bus")
 asyncio.run(bot.registrar(u, ctx))
-check(fake.rows[1][6] == "Pasaje bus" and fake.rows[1][7] == "Auto-email · Op 5", "Descripción cambiada, Observaciones intactas")
+check(fake.rows[1][6] == "Pasaje bus" and fake.rows[1][10:12] == ["Correo", "5"], "Descripción cambiada, Origen y Op intactos")
 ed = ctx.bot.editados[-1]
 nuevo_del = cbs(ed["reply_markup"])[0]
 check(ed["message_id"] == 77 and "» Descripcion: Pasaje bus" in ed["text"] and nuevo_del == f"n:del:2:{sheets.huella(fake.rows[1])}",

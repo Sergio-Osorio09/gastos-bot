@@ -456,12 +456,8 @@ def notificar_telegram(texto, botones=None):
 # ── Registro ──────────────────────────────────────────────────────────────────
 
 def _observaciones(res):
-    partes = ["Auto-email"]
-    if res.get("op"):
-        partes.append(f"Op {res['op']}")
-    if res.get("extra_obs"):
-        partes.append(res["extra_obs"])
-    return " · ".join(partes)
+    """Notas para Observaciones (el origen y el Op van en sus propias columnas)."""
+    return res.get("extra_obs") or ""
 
 def describir(res):
     """Texto corto de lo que se registró (para logs y Telegram)."""
@@ -482,8 +478,10 @@ def describir(res):
 def _ya_en_sheet(res, registros):
     """Anti-duplicados contra el propio Sheet (por si se pierde estado_correos.json)."""
     if res.get("op"):
-        patron = re.compile(rf"\bOp {re.escape(res['op'])}\b")
-        return any(patron.search(str(r.get("Observaciones", ""))) for r in registros)
+        op = str(res["op"])
+        patron = re.compile(rf"\bOp {re.escape(op)}\b")  # filas anteriores a la columna 'Op banco'
+        return any(str(r.get("Op banco", "")).strip() == op or patron.search(str(r.get("Observaciones", "")))
+                   for r in registros)
     fecha = res["dt"].strftime("%d/%m/%Y")
     for m in res["movs"]:
         cuenta = m.get("cuenta") or m.get("origen")
@@ -506,10 +504,12 @@ def _registrar(res) -> list:
     for m in res["movs"]:
         if m["tipo"] == "Transferencia":
             ok = sheets.registrar_transferencia(fecha, hora, m["origen"], m["destino"], m["monto"],
-                                                m.get("descripcion") or "", m["metodo"], obs, dt=dt)
+                                                m.get("descripcion") or "", m["metodo"], obs, dt=dt,
+                                                fuente=sheets.FUENTE_CORREO, op=res.get("op") or "")
         else:
             ok = sheets.registrar_movimiento(fecha, hora, m["tipo"], m["cuenta"], m["metodo"],
-                                             m["monto"], m["descripcion"], obs, dt=dt)
+                                             m["monto"], m["descripcion"], obs, dt=dt,
+                                             fuente=sheets.FUENTE_CORREO, op=res.get("op") or "")
         if ok:
             refs.append((ok[0], ok[1], m["tipo"]))
         fallo |= not ok

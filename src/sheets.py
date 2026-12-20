@@ -3,7 +3,7 @@ import re
 import hashlib
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import gspread
 from google.oauth2.service_account import Credentials
 
@@ -19,7 +19,69 @@ HOJA_NOMBRE = "Movimientos"
 ENCABEZADOS = [
     "Fecha", "Hora", "Tipo", "Cuenta", "Método de pago",
     "Monto", "Descripción", "Observaciones", "Mes", "Año",
+    "Origen", "Op banco", "Ref",
 ]
+# Origen: de dónde salió el movimiento. Op banco: número de operación del banco (anti-duplicados).
+# Ref: une las 2 filas de una transferencia. Observaciones queda libre para notas del usuario.
+FUENTE_MANUAL, FUENTE_CORREO, FUENTE_ATAJO, FUENTE_CUADRE, FUENTE_INGRESO = (
+    "Manual", "Correo", "Atajo", "Cuadre", "Ingreso fijo")
+# Antes de tener columnas propias, todo esto iba dentro de Observaciones:
+# "Auto-email · Op 123 · <notas> · Ref T2026...". Se usa para leer filas viejas y migrarlas.
+_MARCA_LEGADA = {FUENTE_CORREO: "Auto-email", FUENTE_ATAJO: "Atajo",
+                 FUENTE_CUADRE: "Ajuste de saldo", FUENTE_INGRESO: "Ingreso fijo"}
+
+def obs_legada(fuente, op, notas, ref) -> str:
+    """Cómo se veía Observaciones antes de las columnas Origen / Op banco / Ref."""
+    partes = [_MARCA_LEGADA.get(fuente, ""), f"Op {op}" if op else "", notas, f"Ref {ref}" if ref else ""]
+    return " · ".join(p for p in partes if p)
+
+def separar_obs(obs: str):
+    """Inverso de obs_legada: 'Auto-email · Op 123 · Tarj. ****1 · Ref T1' ->
+    (fuente, op, notas, ref). Lo que no es dato interno queda en notas."""
+    fuente, op, ref, notas = FUENTE_MANUAL, "", "", []
+    marcas = {v: k for k, v in _MARCA_LEGADA.items()}
+    for i, parte in enumerate(p for p in str(obs or "").split(" · ") if p):
+        if i == 0 and parte in marcas:
+            fuente = marcas[parte]
+        elif not op and not notas and re.fullmatch(r"Op \S+", parte):
+            op = parte[3:]
+        elif re.fullmatch(r"Ref T\d{14,20}", parte):
+            ref = parte[4:]
+        else:
+            notas.append(parte)
+    return fuente, op, " · ".join(notas), ref
+
+# ── Fechas ────────────────────────────────────────────────────────────────────
+# En el Sheet la Fecha es una fecha real (número de serie con formato dd/mm/aaaa), para que
+# ordenar, filtrar y las tablas dinámicas funcionen. El código siempre trabaja con 'dd/mm/aaaa'.
+_EPOCA = date(1899, 12, 30)
+FORMATO_FECHA = {"type": "DATE", "pattern": "dd/mm/yyyy"}
+
+def fecha_celda(fecha):
+    """'20/12/2026' -> número de serie de Sheets. Si no es una fecha válida, se deja igual."""
+    try:
+        return (datetime.strptime(str(fecha).strip(), "%d/%m/%Y").date() - _EPOCA).days
+    except ValueError:
+        return fecha
+
+def fecha_txt(valor) -> str:
+    """Lo que devuelva el Sheet en la columna Fecha (texto, número de serie, ISO) -> 'dd/mm/aaaa'."""
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        n = float(valor)
+    else:
+        s = str(valor if valor is not None else "").strip()
+        m = re.fullmatch(r"(\d{1,2})/(\d{1,2})/(\d{4})", s)
+        if m:
+            return f"{int(m[1]):02d}/{int(m[2]):02d}/{m[3]}"
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", s)
+        if m:
+            return f"{m[3]}/{m[2]}/{m[1]}"
+        if not re.fullmatch(r"\d+(?:\.\d+)?", s):
+            return s
+        n = float(s)
+    if 20000 < n < 80000:  # 1954..2119: es un número de serie de fecha
+        return (_EPOCA + timedelta(days=int(n))).strftime("%d/%m/%Y")
+    return str(valor)
 
 # Hora de Perú (UTC-5, sin horario de verano). La VM corre en UTC, así que nunca usar ahora() a secas.
 LIMA = timezone(timedelta(hours=-5), "America/Lima")
@@ -79,20 +141,33 @@ def get_sheet():
 # medio se agregó o borró otra fila, nunca se borra/edita la equivocada.
 # (Monto no entra: el Sheet lo devuelve con otro formato, p. ej. 15.0 -> "15".)
 
-_COLS_HUELLA = (0, 1, 2, 3, 4, 6, 7)
+_COLS_HUELLA = (0, 1, 2, 3, 4, 6, 7, 10, 11, 12)
+_COLS_HUELLA_LEGADA = (0, 1, 2, 3, 4, 6, 7)
+
+def _md5(valores, cols) -> str:
+    v = [str(valores[i]) if i < len(valores) else "" for i in cols]
+    return hashlib.md5("|".join(v).encode("utf-8")).hexdigest()[:8]
 
 def huella(valores) -> str:
-    v = [str(valores[i]) if i < len(valores) else "" for i in _COLS_HUELLA]
-    return hashlib.md5("|".join(v).encode("utf-8")).hexdigest()[:8]
+    return _md5(valores, _COLS_HUELLA)
+
+def _huella_legada(valores) -> str:
+    """La huella que tenía la fila antes de separar Origen / Op banco / Ref de Observaciones
+    (para que los botones de notificaciones anteriores a ese cambio sigan funcionando)."""
+    v = [str(x) for x in valores] + [""] * len(ENCABEZADOS)
+    return _md5(v[:7] + [obs_legada(v[10], v[11], v[7], v[12])], _COLS_HUELLA_LEGADA)
+
+def _es(valores, h) -> bool:
+    return huella(valores) == h or _huella_legada(valores) == h
 
 def _localizar(todos, fila, h):
     """Número de fila real del movimiento (fila, huella), o None si ya no existe."""
     if h is None:
         return fila if 2 <= fila <= len(todos) else None
-    if 2 <= fila <= len(todos) and huella(todos[fila - 1]) == h:
+    if 2 <= fila <= len(todos) and _es(todos[fila - 1], h):
         return fila
     for i in range(len(todos), 1, -1):
-        if huella(todos[i - 1]) == h:
+        if _es(todos[i - 1], h):
             return i
     return None
 
@@ -106,17 +181,24 @@ def _fila_de_respuesta(resp):
 
 # ── Escritura ───────────────────────────────────────────────────────────────
 
-def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="", dt=None):
-    """Columnas: Fecha|Hora|Tipo|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año
-    dt: fecha del movimiento para calcular Mes/Año (por defecto, ahora).
+def _fila(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones, base, fuente, op, ref):
+    """(fila a escribir, fila tal como se leerá): solo difieren en la Fecha (número de serie / texto)."""
+    leida = [fecha_txt(fecha), hora, tipo, cuenta, metodo, monto, descripcion, observaciones or "",
+             mes_actual(base), base.year, fuente or "", str(op or ""), ref or ""]
+    return [fecha_celda(leida[0])] + leida[1:], leida
+
+def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones="", dt=None,
+                         fuente=FUENTE_MANUAL, op=""):
+    """Columnas: Fecha|Hora|Tipo|Cuenta|Método de pago|Monto|Descripción|Observaciones|Mes|Año|Origen|Op banco|Ref
+    dt: fecha del movimiento para calcular Mes/Año (por defecto, ahora). fuente va en Origen.
     Devuelve (fila, huella) si se guardó, o None si falló."""
     try:
         sheet = _con_reintentos(get_sheet)
         base = dt or ahora()
-        fila = [fecha, hora, tipo, cuenta, metodo, monto, descripcion,
-                observaciones, mes_actual(base), base.year]
-        resp = sheet.append_row(fila, value_input_option="RAW")
-        return (_fila_de_respuesta(resp), huella(fila))
+        escrita, leida = _fila(fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones,
+                               base, fuente, op, "")
+        resp = sheet.append_row(escrita, value_input_option="RAW")
+        return (_fila_de_respuesta(resp), huella(leida))
     except Exception as e:
         print(f"Error al registrar: {e}")
         return None
@@ -124,11 +206,12 @@ def registrar_movimiento(fecha, hora, tipo, cuenta, metodo, monto, descripcion, 
 TIPO_TRANSFERENCIA = "Transferencia"
 
 def ref_transferencia() -> str:
-    """Identificador único que une las 2 filas de una transferencia (va en Observaciones)."""
-    return "Ref T" + ahora().strftime("%Y%m%d%H%M%S%f")
+    """Identificador único que une las 2 filas de una transferencia (columna Ref)."""
+    return "T" + ahora().strftime("%Y%m%d%H%M%S%f")
 
 def registrar_transferencia(fecha, hora, origen, destino, monto, descripcion="",
-                            metodo="Transferencia", observaciones="", dt=None, ref=None) -> bool:
+                            metodo="Transferencia", observaciones="", dt=None, ref=None,
+                            fuente=FUENTE_MANUAL, op="") -> bool:
     """Registra una transferencia entre cuentas propias como 2 filas:
     salida (monto negativo) en la cuenta origen y entrada (monto positivo) en la destino.
     No cuenta como ingreso ni gasto; ambas filas comparten la misma 'Ref' para borrarlas juntas.
@@ -137,30 +220,61 @@ def registrar_transferencia(fecha, hora, origen, destino, monto, descripcion="",
         sheet = _con_reintentos(get_sheet)
         base = dt or ahora()
         ref = ref or ref_transferencia()
-        obs = f"{observaciones} · {ref}" if observaciones else ref
         monto = abs(float(monto))
-        mes, anio = mes_actual(base), base.year
-        filas = [
-            [fecha, hora, TIPO_TRANSFERENCIA, origen, metodo, -monto,
-             descripcion or f"Transferencia a {destino}", obs, mes, anio],
-            [fecha, hora, TIPO_TRANSFERENCIA, destino, metodo, monto,
-             descripcion or f"Transferencia desde {origen}", obs, mes, anio],
-        ]
-        resp = sheet.append_rows(filas, value_input_option="RAW")
-        return (_fila_de_respuesta(resp), huella(filas[0]))
+        salida = _fila(fecha, hora, TIPO_TRANSFERENCIA, origen, metodo, -monto,
+                       descripcion or f"Transferencia a {destino}", observaciones, base, fuente, op, ref)
+        entrada = _fila(fecha, hora, TIPO_TRANSFERENCIA, destino, metodo, monto,
+                        descripcion or f"Transferencia desde {origen}", observaciones, base, fuente, op, ref)
+        resp = sheet.append_rows([salida[0], entrada[0]], value_input_option="RAW")
+        return (_fila_de_respuesta(resp), huella(salida[1]))
     except Exception as e:
         print(f"Error al registrar transferencia: {e}")
         return None
 
-def _ref_de(observaciones: str):
-    m = re.search(r"Ref T\d{14,20}", str(observaciones or ""))
-    return m.group(0) if m else None
+def _ref_de(r: dict):
+    """Ref de la transferencia (columna Ref, o dentro de Observaciones en filas sin migrar)."""
+    ref = str(r.get("Ref", "") or "").strip()
+    if ref:
+        return ref
+    m = re.search(r"Ref (T\d{14,20})", str(r.get("Observaciones", "") or ""))
+    return m.group(1) if m else None
 
 # ── Lectura / helpers ─────────────────────────────────────────────────────────
 
+def _leer(sheet):
+    """Todas las filas como texto (con encabezado), la Fecha siempre como 'dd/mm/aaaa'."""
+    todos = _con_reintentos(lambda: sheet.get_all_values())
+    for fila in todos[1:]:
+        if fila:
+            fila[0] = fecha_txt(fila[0])
+    return todos
+
+def _numero(v):
+    s = str(v).strip()
+    try:
+        return int(s)
+    except ValueError:
+        try:
+            return float(s)
+        except ValueError:
+            return v
+
 def obtener_todos():
+    """Todos los movimientos como dicts por encabezado. Monto y Año como números; el resto como
+    texto (así 'Op banco' conserva sus ceros a la izquierda)."""
     sheet = _con_reintentos(get_sheet)
-    return _con_reintentos(lambda: sheet.get_all_records())
+    todos = _leer(sheet)
+    if not todos:
+        return []
+    enc = todos[0]
+    regs = []
+    for fila in todos[1:]:
+        r = dict(zip(enc, list(fila) + [""] * (len(enc) - len(fila))))
+        for k in ("Monto", "Año"):
+            if k in r:
+                r[k] = _numero(r[k])
+        regs.append(r)
+    return regs
 
 def _monto(r) -> float:
     try:
@@ -326,7 +440,7 @@ def obtener_ultimos(n=5):
     """Últimos n movimientos como lista de (fila_en_sheet, registro_dict, huella), del más reciente al más antiguo."""
     try:
         sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
+        todos = _leer(sheet)
         if len(todos) < 2:
             return []
         enc = todos[0]
@@ -343,7 +457,7 @@ def obtener_ultimos(n=5):
 def fila_ultimo():
     try:
         sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
+        todos = _leer(sheet)
         return len(todos) if len(todos) >= 2 else None
     except Exception:
         return None
@@ -352,7 +466,7 @@ def borrar_fila(fila: int, h=None) -> tuple:
     """Borra el movimiento (fila, huella). Si es transferencia, borra también su fila pareja."""
     try:
         sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
+        todos = _leer(sheet)
         fila = _localizar(todos, fila, h)
         if not fila:
             return False, "Ese movimiento ya no existe."
@@ -361,10 +475,10 @@ def borrar_fila(fila: int, h=None) -> tuple:
         enc = todos[0]
         reg = dict(zip(enc, todos[fila - 1]))
         if str(reg.get("Tipo", "")).strip().lower() == TIPO_TRANSFERENCIA.lower():
-            ref = _ref_de(reg.get("Observaciones", ""))
+            ref = _ref_de(reg)
             if ref:
                 filas = [i for i in range(2, len(todos) + 1)
-                         if ref in str(dict(zip(enc, todos[i - 1])).get("Observaciones", ""))]
+                         if _ref_de(dict(zip(enc, todos[i - 1]))) == ref]
                 info += " (y su fila pareja)" if len(filas) > 1 else ""
         for f in sorted(filas, reverse=True):  # de abajo hacia arriba para no correr índices
             _con_reintentos(lambda f=f: sheet.delete_rows(f))
@@ -384,7 +498,7 @@ def editar_fila(fila: int, h, tipo, cuenta, metodo, monto, descripcion, observac
     recalcula Mes y Año según la fecha."""
     try:
         sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
+        todos = _leer(sheet)
         fila = _localizar(todos, fila, h)
         if not fila:
             return False, "Ese movimiento ya no existe."
@@ -400,7 +514,7 @@ def editar_fila(fila: int, h, tipo, cuenta, metodo, monto, descripcion, observac
             mes, anio = mes_actual(), ahora().year
         if observaciones is None:
             observaciones = actual.get("Observaciones", "")
-        nuevos = [fecha, hora, tipo, cuenta, metodo, monto, descripcion, observaciones, mes, anio]
+        nuevos = [fecha_celda(fecha), hora, tipo, cuenta, metodo, monto, descripcion, observaciones, mes, anio]
         _con_reintentos(lambda: sheet.update(
             range_name=f"A{fila}:J{fila}", values=[nuevos], value_input_option="RAW"))
         return True, "ok"
@@ -414,7 +528,7 @@ def obtener_fila(fila: int, h):
     """(fila_real, registro_dict) del movimiento (fila, huella), o (None, None) si ya no existe."""
     try:
         sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
+        todos = _leer(sheet)
         real = _localizar(todos, fila, h)
         if not real:
             return None, None
@@ -427,7 +541,7 @@ def cambiar_descripcion(fila: int, h, texto: str) -> tuple:
     """Cambia solo la Descripción. Devuelve (ok, mensaje, (fila, nueva_huella))."""
     try:
         sheet = _con_reintentos(get_sheet)
-        todos = _con_reintentos(lambda: sheet.get_all_values())
+        todos = _leer(sheet)
         real = _localizar(todos, fila, h)
         if not real:
             return False, "Ese movimiento ya no existe.", None
@@ -446,8 +560,8 @@ def cambiar_descripcion(fila: int, h, texto: str) -> tuple:
 
 def convertir_en_transferencia(fila: int, h, otra_cuenta: str) -> tuple:
     """Convierte un Gasto (sale de su cuenta hacia otra_cuenta) o un Ingreso (llega desde
-    otra_cuenta) en una Transferencia entre cuentas propias, conservando fecha, hora y
-    Observaciones (con el 'Op' anti-duplicados). Primero registra la transferencia y luego
+    otra_cuenta) en una Transferencia entre cuentas propias, conservando fecha, hora,
+    Observaciones, Origen y Op banco (anti-duplicados). Primero registra la transferencia y luego
     borra la fila original. Devuelve (ok, mensaje, (fila, huella) de la transferencia)."""
     real, r = obtener_fila(fila, h)
     if not real:
@@ -469,7 +583,8 @@ def convertir_en_transferencia(fila: int, h, otra_cuenta: str) -> tuple:
         dt = None
     ref = registrar_transferencia(fecha, hora, origen, destino, abs(_monto(r)),
                                   str(r.get("Descripción", "")), str(r.get("Método de pago", "")) or "Transferencia",
-                                  str(r.get("Observaciones", "")), dt=dt)
+                                  str(r.get("Observaciones", "")), dt=dt,
+                                  fuente=str(r.get("Origen", "")) or FUENTE_MANUAL, op=str(r.get("Op banco", "")))
     if not ref:
         return False, "No se pudo registrar la transferencia; no se cambió nada.", None
     ok, info = borrar_fila(real, h)

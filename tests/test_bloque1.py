@@ -31,24 +31,7 @@ src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src",
 check("time=dtime(20, 0, tzinfo=LIMA)" in src and "days=(0,)" in src, "bot.py programa domingo 20:00 Lima")
 
 # ── Sheet falso ──
-class FakeSheet:
-    def __init__(self): self.rows = [sheets.ENCABEZADOS[:]]
-    def _fmt(self, x):  # el Sheet devuelve 15.0 como "15"
-        return str(int(x)) if isinstance(x, float) and x.is_integer() else str(x)
-    def append_row(self, fila, value_input_option=None):
-        self.rows.append([self._fmt(x) for x in fila]); n = len(self.rows)
-        return {"updates": {"updatedRange": f"Movimientos!A{n}:J{n}"}}
-    def append_rows(self, filas, value_input_option=None):
-        n0 = len(self.rows) + 1
-        for f in filas: self.rows.append([self._fmt(x) for x in f])
-        return {"updates": {"updatedRange": f"Movimientos!A{n0}:J{len(self.rows)}"}}
-    def get_all_values(self): return [r[:] for r in self.rows]
-    def get_all_records(self):
-        return [dict(zip(self.rows[0], [float(v) if k == "Monto" else v for k, v in zip(self.rows[0], r)]))
-                for r in self.rows[1:]]
-    def delete_rows(self, i): del self.rows[i - 1]
-    def update(self, range_name, values, value_input_option=None):
-        i = int(range_name.split(":")[0][1:]); self.rows[i - 1] = [self._fmt(x) for x in values[0]]
+from sheet_falso import SheetFalso as FakeSheet
 fake = FakeSheet()
 sheets.get_sheet = lambda: fake
 hoy = sheets.ahora(); F, H = hoy.strftime("%d/%m/%Y"), hoy.strftime("%H:%M")
@@ -84,11 +67,11 @@ check(bot.md("ANTHROPIC* CLAUDE_SUB [x] `y`") == r"ANTHROPIC\* CLAUDE\_SUB \[x] 
 
 # ── 5. Borrar / editar por fila exacta ──
 fake.rows = [sheets.ENCABEZADOS[:]]
-r1 = sheets.registrar_movimiento(F, "10:00", "Gasto", "BCP", "Tarjeta débito", 15.0, "ANTHROPIC* CLAUDE SUB", "Auto-email · Op 111")
-r2 = sheets.registrar_movimiento(F, "10:05", "Gasto", "BCP", "Tarjeta débito", 9.5, "TAMBO", "Auto-email · Op 222")
+r1 = sheets.registrar_movimiento(F, "10:00", "Gasto", "BCP", "Tarjeta débito", 15.0, "ANTHROPIC* CLAUDE SUB", fuente=sheets.FUENTE_CORREO, op="111")
+r2 = sheets.registrar_movimiento(F, "10:05", "Gasto", "BCP", "Tarjeta débito", 9.5, "TAMBO", fuente=sheets.FUENTE_CORREO, op="222")
 check(r1 == (2, sheets.huella(fake.rows[1])), "registrar devuelve (fila, huella) y coincide con lo leído del Sheet")
 # Llega otro correo y alguien borra la fila 2 -> la fila de TAMBO pasa a ser la 2
-sheets.registrar_movimiento(F, "10:07", "Gasto", "BN", "Tarjeta débito", 30.0, "KFC", "Auto-email")
+sheets.registrar_movimiento(F, "10:07", "Gasto", "BN", "Tarjeta débito", 30.0, "KFC", "Nota mia", fuente=sheets.FUENTE_CORREO, op="0333")
 del fake.rows[1]
 ok, info = sheets.borrar_fila(*r2)  # r2 decía fila 3, ahora está en la 2
 check(ok and "TAMBO" in info and [r[6] for r in fake.rows[1:]] == ["KFC"], "Borrar encuentra la fila aunque se haya movido")
@@ -96,7 +79,8 @@ ok, info = sheets.borrar_fila(*r2)
 check(not ok and "ya no existe" in info, "Borrar dos veces no borra otra fila")
 fila_kfc = (2, sheets.huella(fake.rows[1]))
 ok, _ = sheets.editar_fila(fila_kfc[0], fila_kfc[1], "Gasto", "BN", "Tarjeta débito", 31.0, "KFC Barranco")
-check(ok and fake.rows[1][6] == "KFC Barranco" and fake.rows[1][7] == "Auto-email", "Editar conserva Observaciones")
+check(ok and fake.rows[1][6] == "KFC Barranco" and fake.rows[1][7] == "Nota mia" and fake.rows[1][10:] == ["Correo", "0333", ""]
+      and fake.rows[1][0] == F and isinstance(fake.crudas[-1][0], int), "Editar conserva Observaciones, Origen, Op y la fecha real")
 check(sheets._localizar(fake.get_all_values(), 2, "deadbeef") is None, "Huella inexistente -> no toca nada")
 r3 = sheets.registrar_transferencia(F, H, "BN", "BCP", 60, "", "Yape", "Op 9")
 ok, info = sheets.borrar_fila(*r3)
@@ -106,7 +90,7 @@ check(bot._ref_fila("delrow:131:ab12cd34") == (131, "ab12cd34") and bot._ref_fil
 
 # /ultimos con descripción que tiene '*': el texto sale escapado
 fake.rows = [sheets.ENCABEZADOS[:]]
-sheets.registrar_movimiento(F, H, "Gasto", "BCP", "Tarjeta débito", 87.4, "ANTHROPIC* CLAUDE SUB", "Auto-email")
+sheets.registrar_movimiento(F, H, "Gasto", "BCP", "Tarjeta débito", 87.4, "ANTHROPIC* CLAUDE SUB", fuente=sheets.FUENTE_CORREO)
 class Msg:
     def __init__(self): self.enviado = None
     async def reply_text(self, texto, **kw): self.enviado = (texto, kw)

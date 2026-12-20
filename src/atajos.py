@@ -13,7 +13,6 @@ import unicodedata
 import sheets
 
 ARCHIVO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "atajos.json")
-OBS = "Atajo"
 MAX_ATAJOS = 12
 
 def clave(nombre) -> str:
@@ -76,7 +75,8 @@ def registrar(k):
         return None, None
     ahora = sheets.ahora()
     ref = sheets.registrar_movimiento(ahora.strftime("%d/%m/%Y"), ahora.strftime("%H:%M"), "Gasto",
-                                      a["cuenta"], a["metodo"], a["monto"], a["descripcion"], OBS)
+                                      a["cuenta"], a["metodo"], a["monto"], a["descripcion"],
+                                      fuente=sheets.FUENTE_ATAJO)
     return ref, a
 
 def hoy(a):
@@ -84,7 +84,7 @@ def hoy(a):
     fecha = sheets.ahora().strftime("%d/%m/%Y")
     regs = [r for r in sheets.obtener_todos()
             if str(r.get("Fecha", "")) == fecha and str(r.get("Tipo", "")) == "Gasto"
-            and str(r.get("Descripción", "")) == a["descripcion"] and str(r.get("Observaciones", "")) == OBS]
+            and str(r.get("Descripción", "")) == a["descripcion"] and str(r.get("Origen", "")) == sheets.FUENTE_ATAJO]
     return len(regs), round(sum(sheets._monto(r) for r in regs), 2)
 
 def listado() -> str:

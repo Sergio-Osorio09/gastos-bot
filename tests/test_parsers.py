@@ -130,33 +130,17 @@ check(r3 and r3["clave"] == "123456" and r3["movs"][0]["monto"] == 25.5 and str(
       "BCP: regresión formato anterior (clave sin prefijo)")
 
 # ── sheets: transferencias contra un Sheet falso ──
-class FakeSheet:
-    def __init__(self):
-        self.rows = [sheets.ENCABEZADOS[:]]
-    def append_row(self, fila, value_input_option=None):
-        self.rows.append([str(x) for x in fila]); n = len(self.rows)
-        return {"updates": {"updatedRange": f"Movimientos!A{n}:J{n}"}}
-    def append_rows(self, filas, value_input_option=None):
-        n0 = len(self.rows) + 1
-        for f in filas: self.rows.append([str(x) for x in f])
-        return {"updates": {"updatedRange": f"Movimientos!A{n0}:J{len(self.rows)}"}}
-    def get_all_values(self): return [r[:] for r in self.rows]
-    def get_all_records(self):
-        return [dict(zip(self.rows[0], [float(v) if k == "Monto" else v for k, v in zip(self.rows[0], r)]))
-                for r in self.rows[1:]]
-    def delete_rows(self, i): del self.rows[i - 1]
-    def update(self, range_name, values, value_input_option=None):
-        i = int(range_name.split(":")[0][1:]); self.rows[i - 1] = [str(x) for x in values[0]]
+from sheet_falso import SheetFalso as FakeSheet
 fake = FakeSheet()
 sheets.get_sheet = lambda: fake
 from datetime import datetime
 hoy = datetime.now()
 F, H = hoy.strftime("%d/%m/%Y"), hoy.strftime("%H:%M")
 sheets.registrar_movimiento(F, H, "Ingreso", "BN", "Tarjeta débito", 1000, "Sueldo")
-sheets.registrar_transferencia(F, H, "BN", "BCP", 60, "", "Yape", "Auto-email · Op 2436411")
+sheets.registrar_transferencia(F, H, "BN", "BCP", 60, "", "Yape", fuente=sheets.FUENTE_CORREO, op="2436411")
 sheets.registrar_movimiento(F, H, "Gasto", "BCP", "Yape", 15, "Yape a Mario")
-check(len(fake.rows) == 5 and fake.rows[2][5] == "-60.0" and fake.rows[3][5] == "60.0", "Transferencia = 2 filas (-60 / +60)")
-check(sheets._ref_de(fake.rows[2][7]) == sheets._ref_de(fake.rows[3][7]) is not None, "Ambas filas comparten Ref")
+check(len(fake.rows) == 5 and fake.rows[2][5] == "-60" and fake.rows[3][5] == "60", "Transferencia = 2 filas (-60 / +60)")
+check(fake.rows[2][12] == fake.rows[3][12] != "" and fake.rows[2][7] == "", "Ambas filas comparten Ref (columna propia)")
 resumen = sheets.obtener_resumen_mes()
 check("Gastos: S/ 15.00" in resumen and "Ingresos: S/ 1000.00" in resumen, "/mes no cuenta la transferencia como gasto")
 print(resumen)
@@ -169,8 +153,8 @@ check(ok and len(fake.rows) == 3 and all(r[2] != "Transferencia" for r in fake.r
 
 # Anti-duplicado contra el Sheet
 regs = fake.get_all_records()
-sheets.registrar_transferencia(F, H, "BN", "BCP", 60, "", "Yape", "Auto-email · Op 2436411")
-check(ew._ya_en_sheet(b, fake.get_all_records()), "Dedup por 'Op' en Observaciones")
+sheets.registrar_transferencia(F, H, "BN", "BCP", 60, "", "Yape", fuente=sheets.FUENTE_CORREO, op="2436411")
+check(ew._ya_en_sheet(b, fake.get_all_records()), "Dedup por la columna 'Op banco'")
 check(not ew._ya_en_sheet({"op": "243641", "movs": [], "dt": hoy}, fake.get_all_records()), "Dedup no confunde ops parecidos")
 
 # ── bot: parseo de texto ──
