@@ -6,3 +6,8 @@ __pycache__/
 *.pyo
 .DS_Store
 *.json
+
+# Datos locales de la VM para deploy/desplegar.sh
+deploy/vm.conf
+VERSION
+backups/

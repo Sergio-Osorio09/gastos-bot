@@ -1,6 +1,7 @@
 import os
 import re
 import logging
+import warnings
 from datetime import datetime, time as dtime
 from dotenv import load_dotenv
 
@@ -910,6 +911,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, registrar))
     app.add_error_handler(on_error)
 
+    warnings.filterwarnings("ignore", message=r"Prior to v20\.0 the `days` parameter")
     # Domingo 8pm hora de Lima. En PTB v20 los días van 0=domingo ... 6=sábado.
     app.job_queue.run_daily(
         resumen_automatico,

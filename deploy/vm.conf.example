@@ -1,0 +1,4 @@
+# Copia este archivo como deploy/vm.conf (no se sube a git) y completa los datos de tu VM.
+VM=ubuntu@IP_DE_TU_VM
+CLAVE=~/.ssh/tu_clave_privada
+DIR=/home/ubuntu/gastos-bot

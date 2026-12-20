@@ -31,7 +31,7 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 
 | Componente | Tecnología |
 |------------|------------|
-| Lenguaje | Python 3 |
+| Lenguaje | Python 3.12 |
 | Telegram | `python-telegram-bot[job-queue]==20.7` (polling) |
 | Hoja de cálculo | Google Sheets vía `gspread` + `google-auth` (service account) |
 | Gráficos | `matplotlib` (backend `Agg`) |
@@ -44,13 +44,21 @@ Pensado para uso personal de un solo usuario (el bot solo responde al `TELEGRAM_
 ```
 gastos-bot/
 ├── src/
-│   ├── bot.py          # Entry point: handlers, flujo de registro, comandos
-│   ├── sheets.py       # Acceso a Google Sheets: registrar/leer/editar/borrar + resúmenes
-│   └── graficos.py     # Generación de gráficos PNG del mes
+│   ├── bot.py           # Entry point: handlers, flujo de registro, comandos
+│   ├── sheets.py        # Acceso a Google Sheets: registrar/leer/editar/borrar + resúmenes
+│   ├── email_watcher.py # Lector de correos BCP / Yape / BN -> Sheet
+│   ├── analisis.py      # /top, /suscripciones, ritmo y proyección
+│   ├── graficos.py      # Gráficos PNG (mes y tendencia)
+│   ├── saldos.py · ingresos.py · presupuestos.py · notif.py · vigia.py
+├── tests/
+│   ├── correr.py        # Corre todas las pruebas: python tests/correr.py
+│   └── test_*.py        # Pruebas con Sheet/Gmail/Telegram simulados y datos inventados
 ├── deploy/
-│   ├── setup.sh             # Instala deps del sistema y crea el venv (Ubuntu)
-│   ├── install-service.sh   # Registra el bot como servicio systemd (24/7)
-│   └── gastos-bot.service   # Plantilla del unit de systemd
+│   ├── desplegar.sh         # Despliegue: pruebas -> respaldo -> copia -> reinicio -> verificación
+│   ├── vm.conf.example      # Plantilla de deploy/vm.conf (IP y clave de la VM; no se versiona)
+│   ├── setup.sh             # Instala Python 3.12 y crea el venv (Ubuntu)
+│   ├── install-service.sh   # Registra los 2 servicios systemd (bot y lector)
+│   └── gastos-*.service     # Plantillas de los units de systemd
 ├── requirements.txt
 ├── Procfile            # worker: python src/bot.py
 ├── .env.example        # Plantilla de variables de entorno
@@ -132,13 +140,24 @@ bash deploy/setup.sh
 sudo bash deploy/install-service.sh
 ```
 
-Gestión del servicio:
+Gestión de los servicios:
 
 ```bash
-journalctl -u gastos-bot -f          # Ver logs en vivo
-sudo systemctl restart gastos-bot    # Reiniciar
-sudo systemctl stop gastos-bot       # Detener
+journalctl -u gastos-bot -u gastos-email -f   # Ver logs en vivo
+sudo systemctl restart gastos-bot gastos-email # Reiniciar
 ```
+
+### Actualizar el código en la VM
+
+Desde tu PC (Git Bash), con `deploy/vm.conf` completado a partir de `deploy/vm.conf.example`:
+
+```bash
+python tests/correr.py              # (opcional) correr las pruebas
+bash deploy/desplegar.sh            # despliega el último commit
+bash deploy/desplegar.sh --revertir # vuelve a la versión anterior
+```
+
+El script corre las pruebas, respalda la versión actual en la VM (`backups/`, guarda las 10 últimas), copia `src/`, reinicia los servicios y, si no quedan bien, restaura solo la versión anterior.
 
 ---
 

@@ -304,14 +304,17 @@ sudo systemctl restart gastos-bot
 sudo systemctl stop gastos-email
 ```
 
-**Actualizar el código** (tras editar en tu PC):
+**Actualizar el código** (tras editar y hacer commit en tu PC):
 ```bash
-# desde tu PC, subir el archivo cambiado:
-scp -i <clave.key> src/bot.py ubuntu@<IP_PUBLICA_DE_TU_VM>:/home/ubuntu/gastos-bot/src/
-# en la VM, reiniciar el servicio afectado:
-ssh -i <clave.key> ubuntu@<IP_PUBLICA_DE_TU_VM> "sudo systemctl restart gastos-bot"
+cp deploy/vm.conf.example deploy/vm.conf   # una sola vez: pon la IP y la clave de tu VM
+bash deploy/desplegar.sh                   # pruebas -> respaldo -> copia -> reinicio -> verificación
+bash deploy/desplegar.sh --revertir        # volver a la versión anterior
 ```
-(Si cambiaste `requirements.txt`, corre también `./venv/bin/pip install -r requirements.txt` en la VM.)
+El script instala dependencias si cambió `requirements.txt` y, si los servicios no quedan bien, restaura solo la versión anterior.
+
+**Pruebas:** `python tests/correr.py` (todo simulado: no toca tu Sheet, Gmail ni Telegram).
+
+**Avisos automáticos:** si el lector de correos falla o se detiene, el bot te avisa por Telegram; `/estado` muestra su situación.
 
 **Consultar meses/años pasados:** abre el Google Sheet y filtra por las columnas `Mes` o `Año`.
 

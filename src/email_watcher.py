@@ -101,17 +101,22 @@ def _decodificar(parte):
     except (LookupError, UnicodeDecodeError):
         return raw.decode("utf-8", "replace")
 
-def _extraer_html(payload):
-    """Busca recursivamente la parte text/html y devuelve su HTML decodificado."""
-    if payload.get("mimeType") == "text/html":
-        html = _decodificar(payload)
-        if html:
-            return html
+def _buscar_parte(payload, tipo=None):
+    """Primera parte (recursivo) del tipo indicado con contenido; tipo=None: cualquiera."""
+    if tipo is None or payload.get("mimeType") == tipo:
+        contenido = _decodificar(payload)
+        if contenido:
+            return contenido
     for parte in payload.get("parts", []) or []:
-        html = _extraer_html(parte)
-        if html:
-            return html
-    return _decodificar(payload)  # fallback: cualquier body con data
+        contenido = _buscar_parte(parte, tipo)
+        if contenido:
+            return contenido
+    return None
+
+def _extraer_html(payload):
+    """El HTML del correo (aunque la parte de texto plano venga primero); si no hay HTML,
+    cualquier cuerpo con contenido."""
+    return _buscar_parte(payload, "text/html") or _buscar_parte(payload) or ""
 
 def _header(payload, nombre):
     for h in payload.get("headers", []) or []:
@@ -181,11 +186,11 @@ def _es_propio(celular="", nombre=""):
     if cel and cel[-9:] in MIS_CELULARES:
         return True
     a, b = _norm(nombre or ""), _norm(TITULAR)
-    # El BN trunca el nombre ("... OSORIO MONTEN"), así que basta con que uno sea prefijo del otro
+    # El BN trunca el nombre ("... PEREZ GOM"), así que basta con que uno sea prefijo del otro
     return bool(a and b and len(a) >= 10 and (b.startswith(a) or a.startswith(b)))
 
 def _mismo_titular(nombre):
-    """True si un nombre corto como 'Sergio Osorio' corresponde al titular (TITULAR_NOMBRE):
+    """True si un nombre corto como 'Juan Perez' corresponde al titular (TITULAR_NOMBRE):
     cada palabra debe estar en el nombre completo (o ser el inicio de una, por truncado)."""
     a, b = _norm(nombre or "").split(), _norm(TITULAR).split()
     if len(a) < 2 or not b:
@@ -249,7 +254,7 @@ def parsear_bcp(html_str):
     return _resultado(op, op, _fecha_texto(txt), [_gasto("BCP", metodo, monto, empresa)])
 
 def _bcp_yapeo_recibido(txt):
-    """'Recibiste un yapeo de S/ 10.00 de Sergio Osorio' -> Ingreso BCP, salvo que lo envíes tú
+    """'Recibiste un yapeo de S/ 10.00 de Juan Perez' -> Ingreso BCP, salvo que lo envíes tú
     (es tu transferencia BN -> Yape, que ya se registra desde el correo del BN)."""
     m = re.search(r"Recibiste un yapeo de\s*S/\s*([\d.,]+)\s+de\s+(.+?)\.\s", txt, re.I)
     if not m:

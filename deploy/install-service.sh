@@ -11,17 +11,19 @@ if [ ! -f "$PROJECT_DIR/.env" ]; then
   exit 1
 fi
 
-echo ">> Instalando servicio gastos-bot (usuario: $SERVICE_USER, dir: $PROJECT_DIR)..."
-sed -e "s|__PROJECT_DIR__|$PROJECT_DIR|g" -e "s|__USER__|$SERVICE_USER|g" \
-  "$PROJECT_DIR/deploy/gastos-bot.service" | sudo tee /etc/systemd/system/gastos-bot.service > /dev/null
+for SERVICIO in gastos-bot gastos-email; do
+  echo ">> Instalando servicio $SERVICIO (usuario: $SERVICE_USER, dir: $PROJECT_DIR)..."
+  sed -e "s|__PROJECT_DIR__|$PROJECT_DIR|g" -e "s|__USER__|$SERVICE_USER|g" \
+    "$PROJECT_DIR/deploy/$SERVICIO.service" | sudo tee /etc/systemd/system/$SERVICIO.service > /dev/null
+done
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now gastos-bot
+sudo systemctl enable --now gastos-bot gastos-email
 
 echo ""
 echo ">> Servicio instalado y arrancado. Estado:"
-sudo systemctl status gastos-bot --no-pager || true
+sudo systemctl status gastos-bot gastos-email --no-pager || true
 echo ""
-echo ">> Ver logs en vivo:   journalctl -u gastos-bot -f"
+echo ">> Ver logs en vivo:   journalctl -u gastos-bot -u gastos-email -f"
 echo ">> Reiniciar:          sudo systemctl restart gastos-bot"
 echo ">> Detener:            sudo systemctl stop gastos-bot"
