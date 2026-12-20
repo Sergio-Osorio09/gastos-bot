@@ -20,6 +20,7 @@ import graficos
 import presupuestos
 import saldos
 import notif
+import ingresos
 import sheets
 
 TOKEN = os.environ.get("TELEGRAM_TOKEN")
@@ -64,6 +65,11 @@ Envía el *monto* y una descripción; el bot te preguntará Tipo y Cuenta con bo
 *Saldos:*
 /saldos — Saldo estimado de cada cuenta
 /saldo bcp 8.30 — Le dices tu saldo real; la diferencia se registra como gastos no registrados (pagos sin correo)
+
+*Ingresos fijos (subvencion):*
+/ingresos — Ver ingresos fijos y si ya llegaron este mes
+/ingresos subvencion 1000 bn 1 — Crear/cambiar (nombre, monto, cuenta, dia de pago)
+Desde el dia de pago te pregunto cada manana si ya llego, con botones para registrarlo.
 
 *Presupuesto (sobre gastos):*
 /presupuesto — Ver estado
@@ -313,11 +319,21 @@ async def saldo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     context.user_data["cuadre"] = {"cuenta": nombre, "real": real, "dif": dif}
     que = "gastos no registrados" if dif < 0 else "ingreso no registrado"
+    extra = []
+    if dif > 0:
+        try:
+            for clave, fijo, key in ingresos.pendientes():
+                if fijo["cuenta"] == nombre and abs(dif - fijo["monto"]) <= max(5.0, fijo["monto"] * 0.1):
+                    extra.append([InlineKeyboardButton(f"Es mi {fijo['nombre']} (S/ {dif:.2f})",
+                                                       callback_data=f"ing:cuadre:{clave}:{key}")])
+                    break
+        except Exception as e:
+            logging.warning("No se pudo revisar ingresos fijos: %s", e)
     await update.message.reply_text(
         f"{nombre}\nSegun lo registrado: S/ {esperado_:.2f}\nTu saldo real: S/ {real:.2f}\n"
         f"Diferencia: S/ {abs(dif):.2f} ({que})\n\n"
         "Si hiciste una compra hace pocos minutos, espera a que llegue su correo antes de cuadrar.",
-        reply_markup=InlineKeyboardMarkup([
+        reply_markup=InlineKeyboardMarkup(extra + [
             [InlineKeyboardButton(f"Registrar S/ {abs(dif):.2f} como {que}", callback_data="cuadre:ajuste")],
             [InlineKeyboardButton("Solo actualizar el saldo (sin registrar)", callback_data="cuadre:reinicio")],
             [BOTON_CANCELAR]]))
@@ -388,6 +404,17 @@ async def registrar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     r = context.user_data.pop("renombrar", None)
     if r:
         await renombrar(update, context, r)
+        return
+    io = context.user_data.pop("ingreso_otro", None)
+    if io:
+        try:
+            monto = float(update.message.text.strip().replace("S/", "").replace(",", ".").split()[0])
+        except (ValueError, IndexError):
+            context.user_data["ingreso_otro"] = io
+            await update.message.reply_text("Enviame solo el monto, por ejemplo: 1000.00",
+                                            reply_markup=InlineKeyboardMarkup([[BOTON_CANCELAR]]))
+            return
+        await registrar_ingreso_fijo(context, update.message.reply_text, io["clave"], io["ciclo"], monto)
         return
     info = analizar_mensaje(update.message.text)
     if not info:
@@ -551,6 +578,44 @@ async def boton_notificacion(query, context, data):
                                        reply_markup=InlineKeyboardMarkup([[BOTON_CANCELAR]]))
         return
 
+async def registrar_ingreso_fijo(context, enviar, clave, key, monto=None):
+    ref, fijo, monto = ingresos.registrar(clave, key, monto)
+    if not fijo:
+        await enviar("Ese ingreso fijo ya no existe (mira /ingresos).")
+        return
+    if not ref:
+        await enviar("Error al guardar. Revisa la conexion con Google Sheets.")
+        return
+    est = saldos.esperado(fijo["cuenta"])
+    linea = f"\nSaldo estimado de {fijo['cuenta']}: S/ {est[0]:.2f}" if est else ""
+    await enviar(f"Registrado: Ingreso S/ {monto:.2f} · {fijo['nombre']} ({fijo['cuenta']}).{linea}",
+                 reply_markup=teclado_acciones(ref[0] or 0, ref[1]))
+
+async def boton_ingreso(query, context, data):
+    """Botones del recordatorio de ingresos fijos: ing:<accion>:<clave>:<AAAA-MM>."""
+    _, accion, clave, key = data.split(":", 3)
+    fijo = ingresos.cargar()["fijos"].get(clave)
+    if not fijo:
+        await query.edit_message_text("Ese ingreso fijo ya no existe (mira /ingresos).")
+        return
+    if accion == "ok":
+        await registrar_ingreso_fijo(context, query.edit_message_text, clave, key)
+    elif accion == "cuadre":
+        c = context.user_data.pop("cuadre", None)
+        if not c:
+            await query.edit_message_text("Esta operacion expiro. Vuelve a enviar /saldo.")
+            return
+        await registrar_ingreso_fijo(context, query.edit_message_text, clave, key, c["dif"])
+    elif accion == "otro":
+        context.user_data["ingreso_otro"] = {"clave": clave, "ciclo": key}
+        await query.edit_message_text(f"Cuanto te llego de {fijo['nombre']}? Enviame solo el monto (ej: 1000.00).",
+                                      reply_markup=InlineKeyboardMarkup([[BOTON_CANCELAR]]))
+    elif accion == "luego":
+        await query.edit_message_text(f"Ok, manana te vuelvo a preguntar por tu {fijo['nombre']}.")
+    elif accion == "no":
+        ingresos.marcar(clave, key, "omitido")
+        await query.edit_message_text(f"Listo, no te pregunto mas por la {fijo['nombre']} de este mes.")
+
 async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.from_user.id != TU_CHAT_ID:
@@ -564,6 +629,7 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("editando_fila", None)
         context.user_data.pop("cuadre", None)
         context.user_data.pop("renombrar", None)
+        context.user_data.pop("ingreso_otro", None)
         await query.edit_message_text("Operacion cancelada.")
         return
 
@@ -576,6 +642,10 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("n:"):
         await boton_notificacion(query, context, data)
+        return
+
+    if data.startswith("ing:"):
+        await boton_ingreso(query, context, data)
         return
 
     if data.startswith("cuadre:"):
@@ -633,6 +703,48 @@ async def boton(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await pedir_o_finalizar(context, query.message, query)
 
+# ── Ingresos fijos ────────────────────────────────────────────────────────────
+
+def teclado_ingreso(clave, key, fijo) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in fila]
+                                 for fila in ingresos.botones(clave, key, fijo)])
+
+async def ingresos_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ingresos | /ingresos <nombre> <monto> <cuenta> <dia> | /ingresos <nombre> off"""
+    if not es_autorizado(update): return
+    args = context.args or []
+    if len(args) == 2 and args[1].lower() in ("off", "quitar", "borrar"):
+        ok = ingresos.quitar(args[0])
+        await update.message.reply_text("Ingreso fijo quitado." if ok else "No existe ese ingreso fijo.")
+        return
+    if len(args) >= 4:
+        cuenta = CUENTAS.get(args[2].lower()) or ALIAS_CUENTA.get(args[2].lower())
+        try:
+            monto, dia = float(args[1].replace(",", ".")), int(args[3])
+        except ValueError:
+            monto = dia = None
+        if not cuenta or not monto or not dia or not 1 <= dia <= 28:
+            await update.message.reply_text("Uso: /ingresos subvencion 1000 bn 1  (dia de pago entre 1 y 28)")
+            return
+        ingresos.fijar(args[0], monto, cuenta, dia)
+    elif args:
+        await update.message.reply_text("Uso: /ingresos subvencion 1000 bn 1  ·  /ingresos subvencion off")
+        return
+    await update.message.reply_text(ingresos.resumen())
+    for clave, fijo, key in ingresos.pendientes():
+        await update.message.reply_text(ingresos.texto_recordatorio(fijo), reply_markup=teclado_ingreso(clave, key, fijo))
+
+async def recordar_ingresos(context: ContextTypes.DEFAULT_TYPE):
+    """Cada mañana: pregunta por los ingresos fijos del mes que aún no llegaron."""
+    try:
+        pend = ingresos.pendientes()
+    except Exception as e:
+        logging.error("No se pudo revisar ingresos fijos: %s", e)
+        return
+    for clave, fijo, key in pend:
+        await context.bot.send_message(chat_id=TU_CHAT_ID, text=ingresos.texto_recordatorio(fijo),
+                                       reply_markup=teclado_ingreso(clave, key, fijo))
+
 # ── Resumen semanal automático (domingos 8pm) ─────────────────────────────────
 
 async def resumen_automatico(context: ContextTypes.DEFAULT_TYPE):
@@ -661,6 +773,7 @@ async def post_init(app: Application):
         BotCommand("efectivo", "Resumen efectivo este mes"),
         BotCommand("saldos", "Saldo estimado de cada cuenta"),
         BotCommand("saldo", "Cuadrar saldo real: /saldo bcp 8.30"),
+        BotCommand("ingresos", "Ingresos fijos (subvencion)"),
         BotCommand("presupuesto", "Ver / fijar presupuesto"),
         BotCommand("ultimos", "Últimos movimientos (editar/borrar)"),
         BotCommand("editar", "Editar el último movimiento"),
@@ -682,6 +795,7 @@ def main():
     app.add_handler(CommandHandler("efectivo", cuenta_handler))
     app.add_handler(CommandHandler("saldos", ver_saldos))
     app.add_handler(CommandHandler("saldo", saldo))
+    app.add_handler(CommandHandler("ingresos", ingresos_cmd))
     app.add_handler(CommandHandler("presupuesto", presupuesto))
     app.add_handler(CommandHandler("ultimos", ultimos))
     app.add_handler(CommandHandler("editar", editar))
@@ -696,6 +810,9 @@ def main():
         time=dtime(20, 0, tzinfo=LIMA),
         days=(0,),
     )
+
+    # Ingresos fijos: todos los días 10am hora de Lima (solo escribe si hay alguno pendiente).
+    app.job_queue.run_daily(recordar_ingresos, time=dtime(10, 0, tzinfo=LIMA))
 
     print("Bot corriendo...")
     app.run_polling()
